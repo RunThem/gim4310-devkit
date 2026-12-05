@@ -15,6 +15,15 @@ import sys
 
 from . import frames
 from .client import GimClient, Reading
+from .discovery import (
+    IDENTIFY_ITEMS,
+    PROBES,
+    decode_config_reply,
+    format_probe_table,
+    identify,
+    parse_id_range,
+    scan,
+)
 from .errors import (
     ConfigError,
     DevkitError,
@@ -40,7 +49,7 @@ from .models import (
 )
 from .safety import SAFETY_BANNER, assert_read_only, forbidden_listing
 from .simulator import MockGimDrive, SimulatedTransport
-from .transport import CanTransport, detect_interfaces
+from .transport import CanTransport, GuardedTransport, detect_interfaces
 
 EXIT_OK = 0
 EXIT_PROTOCOL = 1
@@ -544,6 +553,134 @@ def cmd_read(args) -> int:
     return EXIT_OK if all(r.ok for r in readings) else EXIT_PROTOCOL
 
 
+def cmd_discover(args) -> int:
+    """按 AGENTS §6-7 的鸡生蛋问题做实机定位: 只发 3 个零力矩探针帧."""
+    try:
+        scan_ids = parse_id_range(args.id_range)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+    mode = "can" if args.send else "dry-run"
+    info_stream = sys.stderr if args.json else sys.stdout
+    print_header(mode, bitrate=args.bitrate, channel=args.channel,
+                 interface=args.interface, file=info_stream)
+    print(SAFETY_BANNER, file=info_stream)
+    print(
+        "设备发现: 仅发送本文件定义的 3 个探针帧, 它们在 MIT 解析下力矩为 0; "
+        "不含控制, 写入, 标定, 升级命令.",
+        file=info_stream,
+    )
+
+    estimate = len(scan_ids) * len(PROBES) * args.probe_ms / 1000.0
+    if not args.json:
+        print(file=info_stream)
+        print(format_probe_table(), file=info_stream)
+        print(
+            f"\n扫描计划: {len(scan_ids)} 个 ID({args.id_range}), {len(PROBES)} 轮探针, "
+            f"单点超时 {args.probe_ms:.1f} ms, 最坏耗时约 {estimate:.1f} s",
+            file=info_stream,
+        )
+
+    if not args.send:
+        print("\n本次不会打开适配器, 不会发送任何帧. 要真正扫描, 加 --send.", file=info_stream)
+        if args.json:
+            print(json.dumps({
+                "ok": True, "mode": mode, "scan_ids": scan_ids,
+                "probes": [{"key": p.key, "frame": p.hex, "gim": p.gim_meaning, "mit": p.mit_meaning}
+                           for p in PROBES],
+                "estimate_s": round(estimate, 3),
+            }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    transport = GuardedTransport(CanTransport(args.channel, args.bitrate, args.interface).open())
+    progress = None
+    if args.verbose and not args.json:
+        def progress(probe, can_id) -> None:
+            print(f"\r  扫描中: 探针 {probe.key}  ID=0x{can_id:03X}", end="", file=info_stream)
+
+    try:
+        result = scan(
+            transport,
+            scan_ids,
+            per_id_timeout_s=args.probe_ms / 1000.0,
+            max_hits=args.max_hits,
+            progress=progress,
+        )
+        if args.verbose and not args.json:
+            print(file=info_stream)
+        ident_hits: list = []
+        if result.found and args.identify:
+            for can_id in dict.fromkeys(h.target_id for h in result.hits):
+                ident_hits.extend(identify(transport, can_id))
+    finally:
+        transport.close()
+
+    if args.json:
+        print(json.dumps({
+            "ok": result.found,
+            "mode": mode,
+            "scan_ids": scan_ids,
+            "probes_sent": result.probes_sent,
+            "elapsed_s": round(result.elapsed_s, 3),
+            "aborted": result.aborted,
+            "hits": [{"target_id": h.target_id, "reply_id": h.reply_id, "probe": h.probe_key,
+                      "reply": h.reply_hex, "kind": h.kind, "latency_ms": round(h.latency_ms, 3)}
+                     for h in result.hits],
+            "identify": [{"item": h.probe_key, "reply": h.reply_hex, "kind": h.kind}
+                         for h in ident_hits],
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK if result.found else EXIT_PROTOCOL
+
+    if result.aborted:
+        print(f"\n[中止] {result.aborted}", file=info_stream)
+        return EXIT_TRANSPORT
+    if not result.found:
+        print(
+            f"\n未命中. 已发 {result.probes_sent} 帧, 耗时 {result.elapsed_s:.2f} s, 未收到任何应答.",
+            file=info_stream,
+        )
+        print(
+            "判读: 若 AGENTS §10 记录的 ACK 仍成立, 说明电驱在线但拒绝这些探针; "
+            "可能固件严格校验保留字节, 或处于升级模式. 下一步查 docs/05 §5 的分支表, "
+            "不要直接换更大 ID 段重扫.",
+            file=info_stream,
+        )
+        return EXIT_PROTOCOL
+
+    print(f"\n命中 {len(result.hits)} 个应答(耗时 {result.elapsed_s:.2f} s):")
+    for hit in result.hits:
+        print(f"  目标 ID 0x{hit.target_id:03X}  应答 ID 0x{hit.reply_id:03X}  探针 {hit.probe_key}")
+        print(f"    应答帧 {hit.reply_hex}")
+        print(f"    判读   {hit.kind}")
+        print(f"    往返   {hit.latency_ms:.2f} ms")
+
+    if ident_hits:
+        print("\n关键配置项回读(帧尾 08 00, 两种协议下均零力矩):")
+        labels = dict(IDENTIFY_ITEMS)
+        for hit in ident_hits:
+            conf_id = int(hit.probe_key.split("_")[1], 16)
+            res, value = decode_config_reply(hit)
+            name = labels.get(conf_id, f"配置项 0x{conf_id:02X}")
+            if res is None:
+                print(f"  0x{conf_id:02X} {name}: 非配置应答({hit.reply_hex}, {hit.kind})")
+            elif res != 0:
+                print(f"  0x{conf_id:02X} {name}: 失败 {frames.describe_res(res)}")
+            else:
+                print(f"  0x{conf_id:02X} {name}: {value}")
+
+    best = result.best_id
+    if best is not None:
+        print("\n下一步:")
+        print(f"  python devkit.py config --id 0x{best:02X} --item 0x1C --bitrate {args.bitrate}",
+              file=info_stream)
+        print(
+            "  仅在回读 0x1C = 0(GIM 模式)时可去掉 --send 前的确认, 直接跑 snapshot; "
+            "若 0x1C = 1(MIT 模式), 标准只读帧尾部为 0, 会被解析成满负力矩, 见 docs/05 §4.",
+            file=info_stream,
+        )
+    return EXIT_OK
+
+
 # --- 参数结构 ----------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     fmt = argparse.ArgumentParser(add_help=False)
@@ -589,8 +726,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("what", choices=["config", "param", "indicator", "fault", "commands"])
     p_list.set_defaults(func=cmd_list)
 
-    p_safety = sub.add_parser("safety", parents=[fmt], help="显示只读白名单与被禁命令")
-    p_safety.set_defaults(func=cmd_safety)
+    p_safe = sub.add_parser("safety", parents=[fmt], help="显示只读白名单与被禁命令")
+    p_safe.set_defaults(func=cmd_safety)
+
+    p_disc = sub.add_parser(
+        "discover", parents=[fmt],
+        help="按 ID 段发零力矩探针帧, 定位电驱 CAN ID(设备发现)",
+    )
+    p_disc.add_argument("--range", dest="id_range", default="1-127,128-1023",
+                        help="ID 段, 如 1-100 / 0x01-0x64 / 1,3,5. 默认两段: 1-127 加 128-1023, "
+                             "因本机电驱实测 ID=0x201, 不在手册所述 0~127 内(见 docs/05 §5)")
+    p_disc.add_argument("--bitrate", type=_bitrate, required=True,
+                        help="总线波特率, 支持 1M / 500k / 1000000")
+    p_disc.add_argument("--channel", default="PCAN_USBBUS1", help="适配器通道(默认 PCAN_USBBUS1)")
+    p_disc.add_argument("--interface", default="pcan", help="python-can 后端(默认 pcan)")
+    p_disc.add_argument("--probe-ms", dest="probe_ms", type=float, default=4.0,
+                        help="每个 ID 等待应答的毫秒数(默认 4.0)")
+    p_disc.add_argument("--max-hits", dest="max_hits", type=int, default=1,
+                        help="命中几个即停(默认 1)")
+    p_disc.add_argument("--no-identify", dest="identify", action="store_false",
+                        help="命中后不回读 0x12/0x1C/0x11/0x13")
+    p_disc.set_defaults(func=cmd_discover)
+    p_disc.add_argument("--send", action="store_true", help="真正发送探针帧(默认 dry-run)")
 
     p_version = sub.add_parser("version", parents=[fmt, link], help="获取版本(B1)")
     p_version.set_defaults(func=cmd_read)

@@ -39,6 +39,33 @@ from .frames import (
 #: 允许在无额外授权下发送的命令(全部为纯查询, 不改变电驱状态与存储器)
 ALLOWED_COMMANDS: frozenset[int] = frozenset(READ_ONLY_COMMANDS)
 
+#: 设备发现专用: **整帧字节级**白名单(不是命令字级放行). 见 docs/05.
+#:
+#: 为什么需要: AGENTS §8 Q3 未确认配置项 `0x1C` 是 GIM(0) 还是 MIT(1). 标准只读帧
+#: 尾部为 0, 在 MIT 解析下 12 位力矩码 `t_int = ((B6 & 0x0F) << 8) | B7 = 0`, 即
+#: `t = -A`(满负偏); 电驱若已使能会立刻输出满负力矩(docs/03 §4). 故"ID 未知 +
+#: 协议未知"时, 不能拿 B1/B2 去扫 ID.
+#:
+#: 下列帧把 BYTE6 低 4 位置为 `0x8`, 使 `t_int = 0x800 = 2048`, 恰为 12 位量程中点,
+#: 对应 `t ≈ 0`; 同时 KP = KD = 0, 位置项与速度项都不产生力矩. 在 GIM 解析下它们
+#: 仍落在只读命令字上, 只多了一个非零的保留字节.
+#:
+#: 实测换算(以 A = 1755 N·m 的上界口径): 标准 B1/B2 为 -1755 N·m, 本组帧为 +0.43 N·m,
+#: 即半 LSB 的量化残差, 相差约 4000 倍.
+DISCOVERY_PROBES: frozenset[bytes] = frozenset(
+    {
+        # GIM: 读极对数(0x00/0x00); MIT: pos=+0.39 rad, KP=KD=0, t=0
+        bytes([0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00]),
+        # GIM: 读未知配置项 -> 回 0x05; MIT: pos=+0.39 rad, KP=KD=0, t=0
+        bytes([0x84, 0x00, 0x80, 0x00, 0x00, 0x00, 0x08, 0x00]),
+        # GIM: 未知命令 0x80 -> 回 0x02; MIT: pos=0, vel=0, KP=KD=0, t=0(全零帧)
+        bytes([0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x08, 0x00]),
+        # MIT: 查询异常(F_CMD != 0xFF 时退化为只读查询, 不进控制通道, 见 [MIT §5.2]);
+        # GIM: 0xFF 为未知命令 -> 回 0x02. 用于 MIT 已使能但未使能时不回状态帧的情形.
+        bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFB]),
+    }
+)
+
 #: 高危/写入命令 → (名称, 风险说明). 命中即拒绝, 无例外.
 FORBIDDEN_COMMANDS: dict[int, tuple[str, str]] = {
     CMD_RESET_CONFIG: ("重置配置", "全部配置项回默认值, CAN ID/波特率/减速比/限值丢失, 可能直接失联"),
@@ -71,6 +98,9 @@ def assert_read_only(frame: bytes, *, context: str = "") -> int:
     data = bytes(frame)
     if len(data) != FRAME_LEN:
         raise SafetyViolation(f"帧长必须为 {FRAME_LEN} 字节, 实际 {len(data)} 字节(拒绝发送)")
+    # 整帧精确匹配优先: 这 3 帧在 MIT 解析下力矩为零, 是唯一可跨协议使用的手段
+    if data in DISCOVERY_PROBES:
+        return data[0]
     cmd = data[0]
     if cmd in ALLOWED_COMMANDS:
         return cmd

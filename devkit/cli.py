@@ -681,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
     except NoReplyError as exc:
         _report(
             "无应答",
-            f"{exc}\n提示: GIM 为严格请求-应答协议, 无应答通常意味着 ID/波特率不符或电驱未上电;"
+            f"{exc}\n提示: GIM 为严格请求-应答协议, 无应答通常意味着 ID/波特率不符或电驱未上电; "
             "本工具不会改用其它 ID 重试.",
             args,
             EXIT_PROTOCOL,

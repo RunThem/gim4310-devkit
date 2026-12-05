@@ -205,7 +205,7 @@ class GimClient:
         if reading.exchange.sent and reading.value not in (0, None):
             fault_no = int(reading.value)
             raise FaultActiveError(
-                f"电驱处于异常态(0x{fault_no:02X}: {describe_fault(fault_no)}),"
+                f"电驱处于异常态(0x{fault_no:02X}: {describe_fault(fault_no)}), "
                 "异常未排除前不发送其它帧; 先定位根因, 不要直接 0xB3 清除",
                 fault_no,
             )

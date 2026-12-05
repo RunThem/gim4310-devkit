@@ -484,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"违规 {len(issues)} 处, 扫描 {len(files)} 个文件")
             if issues:
                 print(
-                    "错误: 发现中文全角标点(规则见 AGENTS.md §9.1)."
+                    "错误: 发现中文全角标点(规则见 AGENTS.md §9.1). "
                     "可用 --fix 自动改写, 或手工修正后重新提交.",
                     file=sys.stderr,
                 )

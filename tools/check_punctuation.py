@@ -9,7 +9,7 @@
 
     python tools/check_punctuation.py --all            # 扫描全仓库
     python tools/check_punctuation.py docs README.md   # 扫描指定路径
-    python tools/check_punctuation.py --staged         # 只扫描 git 暂存区
+    python tools/check_punctuation.py --staged         # 只扫描 git 暂存区(判定依据是索引内容)
     python tools/check_punctuation.py --all --fix      # 就地改写
     python tools/check_punctuation.py --table          # 打印映射表与例外
 
@@ -307,6 +307,30 @@ def expand_targets(targets: list[str]) -> list[Path]:
     return files
 
 
+def read_staged_text(path: Path) -> str | None:
+    """读取**索引里**的文本(`:<path>`), 二进制或非 UTF-8 返回 None.
+
+    为什么不读工作区: 钩子要审的是即将提交的内容, 也就是索引里的对象. 两者在
+    "add 之后又改工作区"时会不一致, 读工作区会放过索引里的全角标点, 也会
+    误拦已经改好但还没重新 add 的文件. 这里读索引, 判定与提交内容严格一致.
+    """
+    try:
+        raw = subprocess.run(
+            ["git", "show", f":{display_name(path)}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    if b"\x00" in raw[:4096]:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def staged_files() -> list[Path]:
     """取 git 暂存区中新增/修改/重命名的文件(绝对路径)."""
     try:
@@ -328,22 +352,26 @@ def staged_files() -> list[Path]:
     return files
 
 
-def check_files(files: list[Path], *, fix: bool) -> tuple[list[Issue], int]:
-    """检查(或修复)给定文件.返回 (残留违规, 已修复字符数)."""
+def check_files(
+    files: list[Path], *, fix: bool, from_index: bool = False
+) -> tuple[list[Issue], int]:
+    """检查(或修复)给定文件.返回 (残留违规, 已修复字符数).
+
+    `from_index=True` 时读索引内容且不允许改写(索引不可就地重写).
+    """
     issues: list[Issue] = []
     fixed_total = 0
     for path in files:
-        text = read_text(path)
+        text = read_staged_text(path) if from_index else read_text(path)
         if text is None:
             continue
         display = display_name(path)
-        if fix:
+        if fix and not from_index:
             new_text, count = fix_text(text)
             if count:
                 path.write_bytes(new_text.encode("utf-8"))
                 fixed_total += count
-            remaining = scan_text(new_text, display) if count else scan_text(text, display)
-            issues.extend(remaining)
+            issues.extend(scan_text(new_text, display))
         else:
             issues.extend(scan_text(text, display))
     return issues, fixed_total
@@ -364,7 +392,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("paths", nargs="*", help="待检查的文件或目录")
     parser.add_argument("--all", action="store_true", help=f"检查整个仓库({REPO_ROOT.name})")
-    parser.add_argument("--staged", action="store_true", help="只检查 git 暂存区中的文件")
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="只检查 git 暂存区中的文件; 判定依据是索引里的对象, 不是工作区文件",
+    )
     parser.add_argument("--fix", action="store_true", help="就地改写为半角标点")
     parser.add_argument("--table", action="store_true", help="打印映射表与例外清单,然后退出")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出结果,便于机器消费")
@@ -400,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.paths:
             files = expand_targets(args.paths)
         else:
-            print("错误: 需要 --all,--staged 或至少一个路径", file=sys.stderr)
+            print("错误: 需要 --all, --staged 或至少一个路径", file=sys.stderr)
             return 2
     except FileNotFoundError as exc:
         print(f"错误: 路径不存在: {exc}", file=sys.stderr)
@@ -409,7 +441,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误: {exc}", file=sys.stderr)
         return 2
 
-    issues, fixed_total = check_files(files, fix=args.fix)
+    if args.staged and args.fix:
+        print(
+            "错误: --staged 与 --fix 不能同用. 改写只能作用于工作区文件, "
+            "索引里的对象无法就地重写; 请先对工作区执行 --fix, 重新 add 后再提交.",
+            file=sys.stderr,
+        )
+        return 2
+
+    issues, fixed_total = check_files(files, fix=args.fix, from_index=args.staged)
 
     if args.json:
         print(

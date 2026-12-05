@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
+from tools import check_punctuation
 from tools.check_punctuation import (
     ALLOWED_NEIGHBOURS,
     REPO_ROOT,
@@ -338,6 +342,56 @@ class CliTest(unittest.TestCase):
         code, out, _ = run_main([str(self.root)])
         self.assertEqual(code, 1)
         self.assertIn("a.md", out)
+
+
+GIT = shutil.which("git")
+
+
+@unittest.skipUnless(GIT, "需要 git 可执行文件")
+class StagedIndexTest(unittest.TestCase):
+    """--staged 必须按索引内容判定, 否则钩子会放过索引里的违规."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name)
+        self._git("init", "-q")
+        self._git("config", "user.email", "test@example.com")
+        self._git("config", "user.name", "test")
+        self._patch = mock.patch.object(check_punctuation, "REPO_ROOT", self.repo)
+        self._patch.start()
+
+    def tearDown(self) -> None:
+        self._patch.stop()
+        self._tmp.cleanup()
+
+    def _git(self, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def test_index_content_wins_over_worktree(self) -> None:
+        path = self.repo / "a.md"
+        path.write_text("旧" + COMMA + "版本\n", encoding="utf-8")
+        self._git("add", "a.md")
+        path.write_text("工作区已改好\n", encoding="utf-8")  # 故意不再 add
+        files = check_punctuation.staged_files()
+        self.assertEqual([p.name for p in files], ["a.md"])
+        issues, fixed = check_punctuation.check_files(files, fix=False, from_index=True)
+        self.assertEqual(fixed, 0)
+        self.assertEqual(len(issues), 1, "索引里仍是旧内容, 应当报违规")
+
+    def test_clean_index_passes(self) -> None:
+        path = self.repo / "b.md"
+        path.write_text("状态: 正常\n", encoding="utf-8")
+        self._git("add", "b.md")
+        files = check_punctuation.staged_files()
+        self.assertEqual(check_punctuation.check_files(files, fix=False, from_index=True), ([], 0))
+
+    def test_staged_with_fix_is_usage_error(self) -> None:
+        path = self.repo / "c.md"
+        path.write_text("a" + COMMA, encoding="utf-8")
+        self._git("add", "c.md")
+        code, _, err = run_main(["--staged", "--fix"])
+        self.assertEqual(code, 2)
+        self.assertIn("不能同用", err)
 
 
 class RepoGuardTest(unittest.TestCase):

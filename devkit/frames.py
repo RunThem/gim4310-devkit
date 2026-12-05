@@ -263,7 +263,13 @@ def decode_version_reply(frame: bytes) -> int:
 
 
 def decode_fault_reply(frame: bytes) -> int:
-    """BYTE2 为 FaultNo [GIM §3.2.15]."""
+    """BYTE2 为 FaultNo [GIM §3.2.15].
+
+    实测(2026-12-06): 该应答**只有前 3 字节有效**, BYTE4..7 是上一条应答残留的
+    缓冲内容 -- 4 组交叉实验(前帧分别为 B1 版本 / A2 参数 / B4 温度 / B4 角度)
+    中, B2 的尾 4 字节每次都逐字节等于前帧的尾 4 字节. 故此处只取 BYTE2,
+    **不得**把尾 4 字节当数据解析.
+    """
     data = check_frame(frame)
     if data[0] != CMD_FAULT:
         raise ProtocolError(f"期望 0xB2 应答, 实际首字节 0x{data[0]:02X}")

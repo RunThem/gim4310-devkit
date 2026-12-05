@@ -26,6 +26,7 @@ from tools.check_punctuation import (
     REPO_ROOT,
     build_mapping,
     check_files,
+    expand_targets,
     fix_text,
     is_candidate,
     iter_repo_files,
@@ -258,6 +259,15 @@ class FileTest(unittest.TestCase):
         path.write_bytes(b"\xd6\xd0\xce\xc4")
         self.assertIsNone(read_text(path))
         self.assertEqual(check_files([path], fix=False), ([], 0))
+
+    def test_exclusion_applies_to_explicit_paths_too(self) -> None:
+        notes = self.root / ".workbuddy" / "memory"
+        notes.mkdir(parents=True)
+        path = notes / "2026-12-06.md"
+        path.write_text("笔记" + COMMA + "含全角标点\n", encoding="utf-8")
+        self.assertFalse(is_candidate(path), "显式路径也要遵守目录排除")
+        self.assertEqual(expand_targets([str(path)]), [], "显式路径也要遵守目录排除")
+        self.assertEqual(scan_text(read_text(path), "x")[0].line, 1, "文件本身仍有全角标点, 只是被排除")
 
     def test_suffix_filter(self) -> None:
         for name, expected in (("a.py", True), ("a.md", True), ("a.pdf", False)):

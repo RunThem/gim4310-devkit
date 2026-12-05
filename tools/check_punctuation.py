@@ -276,7 +276,14 @@ def read_text(path: Path) -> str | None:
 
 
 def is_candidate(path: Path) -> bool:
-    """是否纳入检查: 扩展名命中, 或文件名在 NAMED_FILES 里(如 git 钩子)."""
+    """是否纳入检查: 目录不在 EXCLUDED_DIRS, 且扩展名命中或文件名在 NAMED_FILES.
+
+    目录排除放在这里而不是只放在 `iter_repo_files`: `--all`, `--staged` 与显式路径
+    三条入口必须给同一个结论, 否则同一次提交里 `--all` 放过 `.workbuddy/` 的笔记,
+    钩子却把它拦下, 规则就自相矛盾了.
+    """
+    if any(part in EXCLUDED_DIRS for part in path.parts):
+        return False
     if not path.is_file():
         return False
     return path.suffix.lower() in SOURCE_SUFFIXES or path.name in NAMED_FILES

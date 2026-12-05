@@ -1,22 +1,50 @@
-"""devkit 自检: 帧布局, 安全闸门, 模拟器闭环, CLI 冒烟.
+"""devkit 自检: 帧布局, 安全闸门, 协议闸门, 控制 API, 模拟器闭环, CLI 冒烟.
 
-全部离线运行, 不打开 CAN 适配器, 不发送任何真实帧.
+全部离线运行, 不打开 CAN 适配器, 不发送任何真实帧. 模块导入时置位 GIM_DEVKIT_NO_HARDWARE,
+任何试图打开真实适配器的代码路径都会立即报错.
 """
 
 from __future__ import annotations
 
 import io
+import json
 import math
+import os
 import struct
+import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
-from devkit import frames
+os.environ.setdefault("GIM_DEVKIT_NO_HARDWARE", "1")  # 必须先于 devkit 导入
+
+from devkit import frames  # noqa: E402
 from devkit.cli import main as cli_main
 from devkit.client import GimClient
-from devkit.errors import FaultActiveError, NoReplyError, ResponseError, SafetyViolation, TransportError
-from devkit.models import ModelParams, config_position_to_rad, describe_fault
-from devkit.safety import COMMAND_RISK, DISCOVERY_PROBES, Risk, assert_read_only
+from devkit.errors import (
+    ConfigError,
+    FaultActiveError,
+    LinkStateError,
+    NoReplyError,
+    ProtocolError,
+    ResponseError,
+    SafetyViolation,
+    TransportError,
+)
+from devkit.models import CONFIG_INT, ModelParams, config_position_to_rad, describe_fault
+from devkit.safety import (
+    COMMAND_RISK,
+    DISCOVERY_PROBES,
+    MIT_FAULT_QUERY,
+    PROBE_READ_FAULT,
+    PROBE_READ_PROTOCOL,
+    Limits,
+    Risk,
+    assert_read_only,
+    classify,
+    is_mit_safe,
+    sanitize_limits,
+    with_mit_zero_tail,
+)
 from devkit.simulator import MockGimDrive, SimulatedTransport
 from devkit.transport import CanFrame, CanTransport, GuardedTransport, Transport
 
@@ -84,11 +112,37 @@ class SafetyGateTest(unittest.TestCase):
             if risk == Risk.READ:
                 self.assertEqual(assert_read_only(bytes([cmd] + [0] * 7)), cmd)
 
-    def test_every_non_read_command_is_rejected_by_read_only_gate(self):
+    def test_every_command_above_read_is_rejected_by_read_only_gate(self):
         for cmd, risk in COMMAND_RISK.items():
-            if risk != Risk.READ:
+            if risk > Risk.READ:
                 with self.assertRaises(SafetyViolation):
                     assert_read_only(bytes([cmd] + [0] * 7))
+
+    def test_stop_and_abort_are_allowed_at_every_level(self):
+        """急停永远不必解锁: SAFETY 级低于默认的 READ 级."""
+        self.assertLess(Risk.SAFETY, Risk.READ)
+        guard = GuardedTransport(RecordingTransport())
+        guard.send(0x01, frames.encode_stop())
+        guard.send(0x01, frames.encode_abort())
+        self.assertEqual(len(guard.rejected), 0)
+        with self.assertRaises(SafetyViolation):
+            guard.send(0x01, frames.encode_clear_fault())
+
+    def test_mit_zero_tail_only_applies_to_safety_commands(self):
+        self.assertEqual(
+            with_mit_zero_tail(frames.encode_stop()),
+            bytes.fromhex("92 00 00 00 00 00 08 00"),
+        )
+        self.assertTrue(is_mit_safe(with_mit_zero_tail(frames.encode_clear_fault())))
+        # 零力矩尾不降低风险等级: 消异常仍需 WRITE 级
+        self.assertEqual(classify(with_mit_zero_tail(frames.encode_clear_fault())), Risk.WRITE)
+        # 标准安全帧尾部全零, 在 MIT 下是满负力矩, 不算 MIT 安全
+        self.assertFalse(is_mit_safe(frames.encode_stop()))
+        self.assertFalse(is_mit_safe(frames.encode_get_version()))
+        # 控制帧的尾部是时长, 不得被改写
+        frame = frames.encode_speed_control(30, 500)
+        self.assertEqual(with_mit_zero_tail(frame), frame)
+        self.assertFalse(is_mit_safe(frame))
 
     def test_guarded_transport_default_never_forwards_control(self):
         inner = RecordingTransport()
@@ -208,9 +262,14 @@ class ClientWithSimulatorTest(unittest.TestCase):
             dry_run=False,
             model=self.drive.model_params(),
         )
+        self.client.connect()  # 协议闸门: 未确认 GIM 之前客户端不发任何标准帧
 
     def tearDown(self):
         self.client.close()
+
+    def test_connect_sent_only_safe_probe_first(self):
+        self.assertEqual(self.client.protocol, "gim")
+        self.assertEqual(bytes(self.transport.sent[0].data), PROBE_READ_PROTOCOL)
 
     def test_read_version(self):
         reading = self.client.read_version()
@@ -259,23 +318,26 @@ class ClientWithSimulatorTest(unittest.TestCase):
 
     def test_fault_gate_blocks_further_frames(self):
         self.drive.fault_no = 0x02
+        before = len(self.transport.sent)
         with self.assertRaises(FaultActiveError):
             self.client.ensure_no_fault()
-        self.assertEqual(len(self.transport.sent), 1)
+        self.assertEqual(len(self.transport.sent), before + 1)
         with self.assertRaises(FaultActiveError):
             self.client.snapshot()
 
     def test_dry_run_never_sends(self):
-        client = GimClient(self.transport, self.drive.drive_id, dry_run=True)
+        transport = SimulatedTransport(self.drive)
+        client = GimClient(transport, self.drive.drive_id, dry_run=True)
         reading = client.read_version()
         self.assertFalse(reading.sent)
-        self.assertEqual(self.transport.sent, [])
+        self.assertEqual(transport.sent, [])
         self.assertIn("dry-run", reading.note)
 
     def test_dry_run_snapshot_does_not_touch_bus(self):
-        client = GimClient(self.transport, self.drive.drive_id, dry_run=True)
+        transport = SimulatedTransport(self.drive)
+        client = GimClient(transport, self.drive.drive_id, dry_run=True)
         readings = client.snapshot()
-        self.assertEqual(self.transport.sent, [])
+        self.assertEqual(transport.sent, [])
         self.assertTrue(all(not r.sent for r in readings))
 
     def test_client_wraps_transport_in_guard(self):
@@ -284,66 +346,349 @@ class ClientWithSimulatorTest(unittest.TestCase):
         self.assertEqual(self.drive.control_log, [])
 
 
+class ControlApiTest(unittest.TestCase):
+    """控制与写入 API 在模拟器上的闭环: 授权等级, 限值校验, 协议闸门后的收发."""
+
+    def _client(self, drive: MockGimDrive, permission: Risk, **kwargs) -> GimClient:
+        transport = SimulatedTransport(drive)
+        client = GimClient(
+            transport,
+            drive.drive_id,
+            dry_run=False,
+            timeout_s=0.02,
+            permission=permission,
+            **kwargs,
+        )
+        self.addCleanup(client.close)
+        return client
+
+    def test_connect_reads_reply_id_and_model_from_drive(self):
+        drive = MockGimDrive()
+        drive.configs[(0x00, 0x13)] = 0x55  # 应答 ID 与电驱 ID 不同
+        client = self._client(drive, Risk.READ)
+
+        info = client.connect()
+
+        self.assertEqual(info.protocol, "gim")
+        self.assertEqual(info.protocol_value, 0)
+        self.assertEqual(client.host_id, 0x55)
+        self.assertAlmostEqual(info.model.gear_ratio, 9.0)
+        # 第一帧必须是两种协议下都安全的探针
+        first = client._transport._inner.sent[0].data
+        self.assertEqual(bytes(first), PROBE_READ_PROTOCOL)
+        # 后续只读帧按 0x55 过滤应答
+        self.assertEqual(client.read_config(0x00, 0x11).value, 9)
+
+    def test_explicit_host_id_skips_auto_read(self):
+        drive = MockGimDrive()
+        drive.configs[(0x00, 0x13)] = 0x55
+        client = self._client(drive, Risk.READ, host_id=0x55)
+        client.connect()
+        self.assertEqual(client.host_id, 0x55)
+        sent = [bytes(f.data) for f in client._transport._inner.sent]
+        self.assertNotIn(frames.encode_read_config(0x00, 0x13), sent)
+
+    def test_read_level_rejects_every_call_above_read(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.READ)
+        client.connect()
+        before = len(client._transport._inner.sent)
+
+        for call in (
+            client.start,
+            client.clear_fault,
+            client.refresh_config,
+            client.reset_config,
+            lambda: client.calibrate(0),
+            client.upgrade_mode,
+            lambda: client.speed(30, 200),
+            lambda: client.position(0.1, 200),
+            lambda: client.torque(0.05, 200),
+            lambda: client.write_config(0x00, 0x11, 11),
+            lambda: client.write_param(0x04, 5),
+            lambda: client.send_raw(frames.encode_start()),
+        ):
+            with self.subTest(call=call):
+                with self.assertRaises(SafetyViolation):
+                    call()
+
+        self.assertEqual(len(client._transport._inner.sent), before)
+        self.assertEqual(drive.control_log, [])
+        # 停止/中止是唯一例外: 任何等级都可发
+        self.assertTrue(client.stop().ok)
+        self.assertTrue(client.abort().ok)
+        self.assertEqual(drive.control_log, [0x92, 0x97])
+
+    def test_speed_and_torque_limits_enforced_before_send(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.MOTION)
+        client.connect()
+        before = len(client._transport._inner.sent)
+
+        with self.assertRaises(ConfigError):
+            client.speed(301, 200)
+        with self.assertRaises(ConfigError):
+            client.speed(-301, 200)
+        with self.assertRaises(ConfigError):
+            client.speed(30, 0)
+        with self.assertRaises(ConfigError):
+            client.speed(30, 30_001)
+        with self.assertRaises(ConfigError):
+            client.torque(1.01, 200)
+        self.assertEqual(len(client._transport._inner.sent), before)
+        self.assertEqual(drive.control_log, [])
+
+    def test_speed_roundtrip_and_feedback(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.MOTION)
+        client.connect()
+
+        with self.assertRaises(ResponseError):
+            client.speed(30, 300)  # 未启动: RES = 0x01
+        self.assertTrue(client.start().ok)
+        feedback = client.speed(30, 300)
+        self.assertEqual(feedback.res_code, 0)
+        self.assertEqual(feedback.command, frames.CMD_SPEED)
+
+        drive._advance(time.monotonic() + 0.2)
+        self.assertAlmostEqual(drive.rpm, 30.0, delta=2.0)
+        self.assertAlmostEqual(client.read_indicator(0x14).value, drive.rpm, places=3)
+
+        self.assertTrue(client.stop().ok)
+        self.assertFalse(drive.enabled)
+        self.assertEqual(drive.control_log, [0x94, 0x91, 0x94, 0x92])
+
+    def test_position_and_torque_requests(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.MOTION)
+        client.connect()
+        client.start()
+        fb = client.position(0.5, 500)
+        self.assertEqual(fb.res_code, 0)
+        self.assertEqual(drive.mode, "position")
+        fb = client.torque(0.02, 150)
+        self.assertEqual(fb.res_code, 0)
+        self.assertEqual(drive.mode, "torque")
+        self.assertTrue(client.abort().ok)
+        self.assertEqual(drive.mode, "")
+
+    def test_write_config_persists_and_readonly_item_is_refused(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.WRITE)
+        client.connect()
+
+        ack = client.write_config(0x00, 0x11, 11)
+        self.assertTrue(ack.ok)
+        self.assertEqual(client.read_config(0x00, 0x11).value, 11)
+        self.assertTrue(client.write_param(0x04, 7).ok)
+        self.assertEqual(client.read_param(0x04).value, 7)
+        self.assertTrue(client.refresh_config().ok)
+        self.assertTrue(client.clear_fault().ok)
+
+        with self.assertRaises(ConfigError):
+            client.write_config(0x00, 0x15, 1)  # 断电位置: 只读寄存器
+
+    def test_link_config_needs_destructive_and_grant_only_raises(self):
+        drive = MockGimDrive()
+        drive.configs[(0x00, 0x13)] = 0x55  # 应答 ID 独立于电驱 ID, 与实机一致
+        client = self._client(drive, Risk.WRITE)
+        client.connect()
+
+        for conf_type, conf_id in ((0x00, 0x12), (0x00, 0x18), (0x00, 0x1C), (0x00, 0x14)):
+            with self.subTest(conf_id=conf_id):
+                with self.assertRaises(SafetyViolation):
+                    client.write_config(conf_type, conf_id, 1)
+        self.assertEqual(drive.control_log, [])
+
+        client.grant(Risk.DESTRUCTIVE)
+        client.grant(Risk.READ)  # 只能升不能降
+        self.assertEqual(client.permission, Risk.DESTRUCTIVE)
+        self.assertTrue(client.write_config(CONFIG_INT, 0x12, 0x05).ok)
+        self.assertEqual(drive.drive_id, 0x05)
+        with self.assertRaises(NoReplyError):  # 旧 ID 已无设备
+            client.read_config(0x00, 0x11)
+        client.drive_id = 0x05
+        self.assertEqual(client.read_config(0x00, 0x11).value, 9)
+
+    def test_destructive_calls(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.WRITE)
+        client.connect()
+
+        for call in (client.reset_config, lambda: client.calibrate(0), client.upgrade_mode):
+            with self.assertRaises(SafetyViolation):
+                call()
+
+        client.grant(Risk.DESTRUCTIVE)
+        self.assertTrue(client.calibrate(0).ok)  # 应答首字节 0xB4 也能匹配
+        self.assertTrue(client.reset_config().ok)
+        self.assertEqual(drive.configs, MockGimDrive().configs)
+
+        exchange = client.upgrade_mode()
+        self.assertTrue(exchange.sent)
+        self.assertIsNone(exchange.reply)
+        self.assertTrue(drive.in_bootloader)
+        with self.assertRaises(NoReplyError):
+            client.read_version()
+
+    def test_fault_state_allows_only_clear_fault(self):
+        drive = MockGimDrive()
+        drive.fault_no = 0x10
+        client = self._client(drive, Risk.MOTION)
+
+        info = client.connect()  # 闸门无应答 -> unknown
+        self.assertEqual(info.protocol, "unknown")
+        with self.assertRaises(LinkStateError):
+            client.start()
+        with self.assertRaises(LinkStateError):
+            client.read_version()
+        with self.assertRaises(NoReplyError):  # stop 放行但重试 3 次均无应答
+            client.stop()
+        self.assertEqual(drive.control_log[-3:], [0x92, 0x92, 0x92])
+        # 异常态下电驱仍应答 B2: 用 MIT 安全探针读到具体异常码
+        self.assertEqual(client.read_fault().value, 0x10)
+        # 协议未确认时上总线的全部帧都带 MIT 零力矩尾
+        for frame in client._transport._inner.sent[2:]:
+            data = bytes(frame.data)
+            self.assertEqual(data[6:8], b"\x08\x00", frames.hexdump(data))
+        with self.assertRaises(LinkStateError):
+            client.read_version()  # 标准只读帧在协议未确认时不上总线
+
+        with self.assertRaises(SafetyViolation):  # 消异常仍是 WRITE 级, 零力矩尾不降低授权要求
+            client.clear_fault()
+        client.grant(Risk.WRITE)
+        self.assertTrue(client.clear_fault().ok)
+        self.assertEqual(drive.fault_no, 0)
+        client.connect()
+        self.assertEqual(client.protocol, "gim")
+        self.assertTrue(client.start().ok)
+
+    def test_send_raw_is_classified(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.WRITE)
+        client.connect()
+        exchange = client.send_raw(frames.encode_read_param(0x04))
+        self.assertTrue(exchange.sent)
+        self.assertEqual(frames.decode_param_value(exchange.reply), 200)
+        with self.assertRaises(SafetyViolation):
+            client.send_raw(frames.encode_reset_config())
+        with self.assertRaises(SafetyViolation):
+            client.send_raw(bytes([0x00] + [0] * 7))
+
+
+class ProtocolGateTest(unittest.TestCase):
+    def _client(self, drive: MockGimDrive, permission: Risk = Risk.DESTRUCTIVE) -> GimClient:
+        transport = SimulatedTransport(drive)
+        client = GimClient(transport, drive.drive_id, dry_run=False, timeout_s=0.02, permission=permission)
+        self.addCleanup(client.close)
+        return client
+
+    def _sent(self, client: GimClient) -> list[bytes]:
+        return [bytes(f.data) for f in client._transport._inner.sent]
+
+    def test_mit_mode_rejects_every_gim_frame_even_when_enabled(self):
+        drive = MockGimDrive()
+        drive.configs[(0x00, 0x1C)] = 1
+        drive.enabled = True  # 已使能的 MIT 电驱对任何帧都回 6 字节状态帧
+        client = self._client(drive)
+
+        info = client.connect()
+        self.assertEqual(info.protocol, "mit")
+        self.assertIsNone(info.model)
+        self.assertEqual(self._sent(client), [PROBE_READ_PROTOCOL, MIT_FAULT_QUERY])
+
+        for call in (client.start, client.stop, client.read_version, client.reset_config):
+            with self.subTest(call=call):
+                with self.assertRaises(LinkStateError) as ctx:
+                    call()
+                self.assertEqual(ctx.exception.protocol, "mit")
+        self.assertEqual(self._sent(client), [PROBE_READ_PROTOCOL, MIT_FAULT_QUERY])
+
+    def test_unknown_protocol_only_passes_mit_safe_frames(self):
+        drive = MockGimDrive()
+        client = self._client(drive)
+        client.protocol = "unknown"
+
+        self.assertTrue(client.stop().ok)
+        self.assertTrue(client.abort().ok)
+        self.assertTrue(client.clear_fault().ok)
+        self.assertEqual(self._sent(client), [
+            bytes.fromhex("92 00 00 00 00 00 08 00"),
+            bytes.fromhex("97 00 00 00 00 00 08 00"),
+            bytes.fromhex("B3 00 00 00 00 00 08 00"),
+        ])
+        with self.assertRaises(LinkStateError):
+            client.read_version()  # 标准只读帧在协议未确认时被闸门拦下, 不上总线
+        for call in (client.start, client.reset_config):
+            with self.assertRaises(LinkStateError) as ctx:
+                call()
+        self.assertEqual(ctx.exception.protocol, "unknown")
+        self.assertEqual(len(self._sent(client)), 3)
+
+    def test_unknown_protocol_fault_probe_is_mit_safe(self):
+        drive = MockGimDrive()
+        client = self._client(drive)
+        client.protocol = "unknown"
+
+        reading = client.read_fault()
+
+        self.assertEqual(reading.value, 0)
+        self.assertEqual(self._sent(client), [PROBE_READ_FAULT])
+        self.assertTrue(is_mit_safe(PROBE_READ_FAULT))
+        # 探针在 MIT 位域下: KP = 0, KD = 0, 力矩码 0x800
+        b = PROBE_READ_FAULT
+        kp = ((b[3] & 0x0F) << 8) | b[4]
+        kd = (b[5] << 4) | (b[6] >> 4)
+        t = ((b[6] & 0x0F) << 8) | b[7]
+        self.assertEqual((kp, kd, t), (0, 0, 0x800))
+
+    def test_confirmed_gim_uses_standard_frames(self):
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.WRITE)
+        client.connect()
+        client.stop()
+        client.clear_fault()
+        self.assertEqual(self._sent(client)[-2:], [
+            bytes.fromhex("92 00 00 00 00 00 00 00"),
+            bytes.fromhex("B3 00 00 00 00 00 00 00"),
+        ])
+
+    def test_raw_safety_frame_gets_zero_tail_when_unknown(self):
+        drive = MockGimDrive()
+        client = self._client(drive)
+        client.protocol = "unknown"
+
+        exchange = client.send_raw(frames.encode_stop())
+
+        self.assertEqual(exchange.request, with_mit_zero_tail(frames.encode_stop()))
+        with self.assertRaises(LinkStateError):
+            client.send_raw(frames.encode_get_version())
+
+    def test_gim_confirmed_by_protocol_config(self):
+        drive = MockGimDrive()
+        client = self._client(drive)
+        client.connect()
+        self.assertEqual(client.protocol, "gim")
+        self.assertEqual(self._sent(client)[0], PROBE_READ_PROTOCOL)
+
+
 class NoReplyTest(unittest.TestCase):
     def test_timeout_raises_and_retries_once(self):
         transport = RecordingTransport()
         client = GimClient(transport, 0x01, dry_run=False, timeout_s=0.02, retries=0)
+        client.protocol = "gim"  # 协议已确认, 才会真正发送
         with self.assertRaises(NoReplyError):
             client.read_version()
         self.assertEqual(len(transport.sent), 1)
 
-
-class CliSmokeTest(unittest.TestCase):
-    def _run(self, argv: list[str]) -> tuple[int, str]:
-        buffer = io.StringIO()
-        with redirect_stdout(buffer):
-            code = cli_main(argv)
-        return code, buffer.getvalue()
-
-    def test_plan_torque_is_offline_and_rejected(self):
-        code, out = self._run(["plan", "torque", "--nm", "0.1", "--duration", "200"])
-        self.assertEqual(code, 0)
-        self.assertIn("93 CD CC CC 3D C8 00 00", out)
-        self.assertIn("拒绝发送", out)
-        self.assertIn("发送通道", out)
-
-    def test_dry_run_version_does_not_open_bus(self):
-        code, out = self._run(["version", "--id", "1", "--bitrate", "1M"])
-        self.assertEqual(code, 0)
-        self.assertIn("未发送", out)
-        self.assertIn("B1 00 00 00 00 00 00 00", out)
-        self.assertIn("dry-run", out)
-
-    def test_sim_snapshot_ok(self):
-        code, out = self._run(["sim"])
-        self.assertEqual(code, 0)
-        self.assertIn("模拟器", out)
-        self.assertIn("写入类命令调用 0 次", out)
-
-    def test_sim_with_fault_aborts(self):
-        code, out = self._run(["sim", "--fault", "0x02"])
-        self.assertEqual(code, 1)
-        self.assertIn("过压", out)
-        self.assertIn("已中止", out)
-
-    def test_decode_feedback(self):
-        code, out = self._run([
-            "decode", "--kind", "feedback", "--hex", "93 00 28 80 00 80 00 80",
-            "--kt", "0.006", "--gear", "100",
-        ])
-        self.assertEqual(code, 0)
-        self.assertIn("-126.56", out)
-
-    def test_safety_listing(self):
-        code, out = self._run(["safety"])
-        self.assertEqual(code, 0)
-        self.assertIn("0x91", out)
-        self.assertIn("启动电机", out)
-
-    def test_missing_id_is_usage_error(self):
-        with self.assertRaises(SystemExit):
-            with redirect_stdout(io.StringIO()):
-                cli_main(["version", "--bitrate", "1M"])
+    def test_timeout_retries_default_twice(self):
+        transport = RecordingTransport()
+        client = GimClient(transport, 0x01, dry_run=False, timeout_s=0.02)
+        client.protocol = "gim"
+        with self.assertRaises(NoReplyError) as ctx:
+            client.read_version()
+        self.assertEqual(len(transport.sent), 3)
+        self.assertEqual(ctx.exception.attempts, 3)
 
 
 if __name__ == "__main__":

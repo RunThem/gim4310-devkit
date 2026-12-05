@@ -57,6 +57,8 @@ from .safety import (
     Risk,
     classify,
     config_item_risk,
+    is_mit_safe,
+    with_mit_zero_tail,
 )
 from .transport import GuardedTransport, Transport
 
@@ -190,6 +192,14 @@ class GimClient:
         return ids
 
     # --- 授权与链路状态 ----------------------------------------------------
+    def grant(self, risk: Risk) -> None:
+        """提升本实例的授权等级(只能升不能降). 用于破坏性命令在口令核对通过之后."""
+        risk = Risk(risk)
+        if risk > self.permission:
+            self.permission = risk
+            if self._transport is not None:
+                self._transport.permission = risk
+
     def require(self, risk: Risk) -> None:
         risk = Risk(risk)
         if risk > self.permission:
@@ -245,9 +255,14 @@ class GimClient:
         *,
         any_id: bool = False,
         attempts: int | None = None,
+        gate: bool = True,
     ) -> Exchange:
         risk = classify(request)
         self.require(risk)
+        if gate and not is_mit_safe(request):
+            # 协议闸门: 除两种协议下都无副作用的帧(探针, 带 MIT 零力矩尾的安全命令)之外,
+            # 必须先确认 GIM 模式. 标准帧尾部全零, 在 MIT 解析下是满负力矩.
+            self.require_gim()
         if not self.exchange_enabled:
             return Exchange(label, request)
         assert self._transport is not None
@@ -276,7 +291,9 @@ class GimClient:
         try:
             if any_frame:
                 return self._exchange_any_frame(request)
-            return self._exchange(request, "协议闸门", expect_cmds, any_id=True, attempts=1)
+            return self._exchange(
+                request, "协议闸门", expect_cmds, any_id=True, attempts=1, gate=False
+            )
         except NoReplyError:
             return None
 
@@ -341,8 +358,13 @@ class GimClient:
         exchanges: list[Exchange] = []
         protocol_value: int | None = None
         protocol = "unknown"
+        # MIT 模式下已使能的电驱对任何 8 字节帧都回 6 字节状态帧, 必须按帧长排除
         probe = self._try(PROBE_READ_PROTOCOL, (frames.CMD_READ_CONFIG,))
-        if probe is not None and probe.reply is not None:
+        if (
+            probe is not None
+            and probe.reply is not None
+            and len(probe.reply) == frames.FRAME_LEN
+        ):
             exchanges.append(probe)
             if frames.res_code(probe.reply) == 0:
                 protocol_value = int(frames.decode_config_value(probe.reply, 0x00))
@@ -389,7 +411,8 @@ class GimClient:
         )
 
     def read_fault(self) -> Reading:
-        request = frames.encode_get_fault()
+        """`B2` 获取异常. 协议未确认时自动改用 MIT 零力矩尾的探针形式."""
+        request = self._safety_request(frames.encode_get_fault())
         ex = self._exchange(request, "获取异常", (frames.CMD_FAULT,))
         if not ex.sent:
             return Reading("fault", "异常状态", None, "", ex, "dry-run: 未发送, 仅显示计划帧", "hex2")
@@ -510,18 +533,25 @@ class GimClient:
                 error=f"{type(exc).__name__}: {exc}",
             )
 
+    def _safety_request(self, frame: bytes) -> bytes:
+        """安全命令的请求帧. 协议未确认(GIM 之外)时换成 MIT 零力矩尾, 确认 GIM 后用标准帧."""
+        if self.exchange_enabled and self.protocol != "gim":
+            return with_mit_zero_tail(frame)
+        return bytes(frame)
+
     # --- 安全帧 -----------------------------------------------------------
     def stop(self) -> Ack:
-        """`0x92` 停止电机: 终止运行状态. 任何授权等级都可发."""
+        """`0x92` 停止电机: 终止运行状态. 任何授权等级都可发, 协议未确认时也可发."""
         self._gim_or_unknown()
-        return self._ack(frames.encode_stop(), "停止电机")
+        return self._ack(self._safety_request(frames.encode_stop()), "停止电机")
 
     def abort(self) -> Ack:
-        """`0x97` 中止当前控制指令(保持使能). 任何授权等级都可发."""
+        """`0x97` 中止当前控制指令(保持使能). 任何授权等级都可发, 协议未确认时也可发."""
         self._gim_or_unknown()
-        return self._ack(frames.encode_abort(), "中止控制")
+        return self._ack(self._safety_request(frames.encode_abort()), "中止控制")
 
     def _gim_or_unknown(self) -> None:
+        """MIT 模式下本工具不提供任何发送通道(连安全帧也不发, MIT 的停止是 FF..FD)."""
         if self.dry_run or self.protocol in ("gim", "unknown", None):
             return
         self.require_gim()
@@ -569,7 +599,8 @@ class GimClient:
         if spec is not None and spec.readonly:
             raise ConfigError(f"配置项 {spec.key}({spec.name})只读, 不可写")
         request = frames.encode_write_config(conf_type, conf_id, value)
-        return self._ack(request, f"修改配置项 {spec.name if spec else conf_id:02X}")
+        label = f"修改配置项 {spec.name}" if spec else f"修改配置项 {conf_type:02X}/{conf_id:02X}"
+        return self._ack(request, label)
 
     def write_param(self, para_id: int, value: int) -> Ack:
         """`0xA1` 修改参数项(控制环增益). 需 WRITE 级."""
@@ -585,9 +616,9 @@ class GimClient:
         return self._ack(frames.encode_refresh_config(), "刷新配置")
 
     def clear_fault(self) -> Ack:
-        """`0xB3` 消除异常. 需 WRITE 级; 未定位根因不要清除."""
+        """`0xB3` 消除异常. 需 WRITE 级; 未定位根因不要清除. 协议未确认时也可发(零力矩尾)."""
         self._gim_or_unknown()
-        return self._ack(frames.encode_clear_fault(), "消除异常")
+        return self._ack(self._safety_request(frames.encode_clear_fault()), "消除异常")
 
     def reset_config(self) -> Ack:
         """`0x81` 重置配置: 全部配置项回默认值. 需 DESTRUCTIVE 级."""
@@ -617,10 +648,13 @@ class GimClient:
         return Exchange("进入升级模式", request, None, True, 0.0)
 
     def send_raw(self, frame: bytes) -> Exchange:
-        """发送任意 8 字节帧, 风险等级按命令字判定(未知命令字拒绝)."""
+        """发送任意 8 字节帧, 风险等级按命令字判定(未知命令字拒绝).
+
+        协议未确认时, 安全命令的尾部会被换成 MIT 零力矩编码; 其它帧被协议闸门拦下.
+        """
+        frame = bytes(frame)
         risk = classify(frame)
-        if risk > Risk.SAFETY:
-            self.require_gim()
         self.require(risk)
-        expect = frames.response_commands(frame[0])
-        return self._exchange(bytes(frame), "raw", expect)
+        request = self._safety_request(frame)
+        expect = frames.response_commands(request[0])
+        return self._exchange(request, "raw", expect)

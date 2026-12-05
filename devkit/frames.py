@@ -164,7 +164,10 @@ def encode_get_version() -> bytes:
 
 
 def encode_get_fault() -> bytes:
-    """`B2 00 00 00 00 00 00 00` [GIM §3.2.15]."""
+    """`B2 00 00 00 00 00 00 00` [GIM §3.2.15].
+
+    协议未确认时由客户端换成 MIT 零力矩尾(`safety.with_mit_zero_tail`), 不在此处处理.
+    """
     return make_frame(CMD_FAULT, 0, 0, 0, 0, 0, 0, 0)
 
 

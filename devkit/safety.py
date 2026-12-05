@@ -47,10 +47,13 @@ from .frames import (
 
 
 class Risk(IntEnum):
-    """帧的风险等级, 数值越大越危险."""
+    """帧的风险等级, 数值越大越危险.
 
-    READ = 0
-    SAFETY = 1
+    `SAFETY` 排在 `READ` 之下: 默认授权(READ)永远包含停止/中止, 任何等级都不必为急停解锁.
+    """
+
+    SAFETY = 0
+    READ = 1
     MOTION = 2
     WRITE = 3
     DESTRUCTIVE = 4
@@ -98,6 +101,11 @@ COMMAND_RISK: dict[int, Risk] = {
 
 #: 命令字 → (名称, 后果说明). 供拒绝信息, `safety` 子命令与 `list commands` 使用.
 COMMAND_INFO: dict[int, tuple[str, str]] = {
+    CMD_VERSION: ("获取版本", "纯查询"),
+    CMD_FAULT: ("获取异常", "纯查询; 异常态下仍应答"),
+    CMD_READ_CONFIG: ("获取配置项", "纯查询"),
+    CMD_READ_PARAM: ("获取参数项", "纯查询"),
+    CMD_INDICATOR: ("获取指标项", "纯查询"),
     CMD_RESET_CONFIG: ("重置配置", "全部配置项回默认值, CAN ID/波特率/减速比/限值丢失, 可能直接失联"),
     CMD_REFRESH_CONFIG: ("刷新配置", "使已修改的配置项即时生效, 改变电驱行为"),
     CMD_WRITE_CONFIG: ("修改配置项", "可改写 CAN ID/波特率/协议/零点/限值, 直接改变电驱行为"),
@@ -159,9 +167,36 @@ DISCOVERY_PROBES: frozenset[bytes] = frozenset(
 PROBE_READ_PROTOCOL: bytes = bytes([0x84, 0x00, 0x1C, 0x00, 0x00, 0x00, 0x08, 0x00])
 MIT_FAULT_QUERY: bytes = bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFB])
 
+#: 协议未确认时仍允许发送的命令(停止/中止/消异常/查异常). 它们的标准帧尾部全零, 在 MIT 解析下
+#: 是满负力矩; 只有换成 `MIT_ZERO_TAIL` 后才是 MIT 零力矩, 才可在协议未确认时上总线.
+MIT_ZERO_TAIL: bytes = bytes([0x08, 0x00])
+SAFETY_COMMANDS: frozenset[int] = frozenset({CMD_STOP, CMD_ABORT, CMD_FAULT, CMD_CLEAR_FAULT})
+#: 协议未确认时的查异常探针: `B2` + MIT 零力矩尾(GIM 下尾部无参数, 是否被忽略待实机确认)
+PROBE_READ_FAULT: bytes = bytes([0xB2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00])
+
+
+def with_mit_zero_tail(frame: bytes) -> bytes:
+    """把安全帧(无参数命令)的尾部换成 MIT 零力矩编码 `08 00`. 其它帧原样返回."""
+    data = bytes(frame)
+    if data[0] in SAFETY_COMMANDS:
+        return data[:6] + MIT_ZERO_TAIL
+    return data
+
+
+def is_mit_safe(frame: bytes) -> bool:
+    """该帧在 MIT 解析下是否不产生力矩(即协议未确认时也可发送).
+
+    只有两类: 设备发现/协议闸门的整帧探针, 以及带 MIT 零力矩尾的安全命令. 注意这只回答
+    "两种协议下都无副作用", 不改变帧本身的风险等级(消异常仍需 WRITE 级授权).
+    """
+    data = bytes(frame)
+    if data in DISCOVERY_PROBES or data == PROBE_READ_PROTOCOL:
+        return True
+    return data[0] in SAFETY_COMMANDS and data[6:8] == MIT_ZERO_TAIL
+
 
 def classify(frame: bytes) -> Risk:
-    """归入风险等级. 整帧探针优先(它们在 MIT 解析下力矩为零), 其余按命令字.
+    """归入风险等级. 整帧探针按只读处理(它们在 MIT 解析下力矩为零), 其余按命令字.
 
     未知命令字抛 SafetyViolation: 语义未知的帧一律不发.
     """

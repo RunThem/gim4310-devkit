@@ -7,18 +7,23 @@
     GuardedTransport        -- 装饰器, 在 `send` 前按风险等级授权
 
 关键点: `GuardedTransport` 是本工程唯一能到达适配器的路径, 高于当前授权等级的帧
-在 `send()` 入口即被 SafetyViolation 拦截. 它默认只放行只读帧; 运动与写入能力必须
-显式授予(`permission=Risk.MOTION` 等), 没有环境变量可以绕过.
+在 `send()` 入口即被 SafetyViolation 拦截. 默认只放行只读帧与安全帧; 运动与写入能力必须
+显式授予(`permission=Risk.MOTION` 等), 没有环境变量可以绕过. 唯一的环境变量开关
+`GIM_DEVKIT_NO_HARDWARE` 只能收紧(禁止打开适配器), 不能放宽.
 """
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from .errors import TransportError
 from .frames import FRAME_LEN
 from .safety import Risk, check_permission
+
+#: 置位后 `CanTransport.open()` 一律拒绝: 测试套件用它保证绝不触碰真实总线
+ENV_NO_HARDWARE = "GIM_DEVKIT_NO_HARDWARE"
 
 
 @dataclass(frozen=True)
@@ -112,6 +117,11 @@ class CanTransport(Transport):
         self._bus = None
 
     def open(self) -> "CanTransport":
+        if os.environ.get(ENV_NO_HARDWARE):
+            # 测试套件的硬保险: 任何路径只要试图打开真实适配器, 立即失败而不是上总线
+            raise TransportError(
+                f"已设置 {ENV_NO_HARDWARE}, 拒绝打开 CAN 适配器(测试必须用 --sim 或 --dry-run)"
+            )
         try:
             import can  # 延迟导入: 离线子命令不应强依赖 python-can
         except ImportError as exc:  # pragma: no cover - 环境已装

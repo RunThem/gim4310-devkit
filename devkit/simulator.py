@@ -283,8 +283,12 @@ class MockGimDrive:
         if cmd == CMD_VERSION:
             return bytes([CMD_VERSION, 0x00, 0x00, 0x00]) + struct.pack("<I", self.version)
         if cmd == CMD_FAULT:
-            # 与实机一致: 只有前 3 字节有效, 尾部是缓冲残留(全零)
+            # 与实机一致: 只有前 3 字节有效, 尾部是缓冲残留(全零); 尾部参数被忽略
             return bytes([CMD_FAULT, 0x00, self.fault_no, 0x00, 0x00, 0x00, 0x00, 0x00])
+        if cmd == CMD_CLEAR_FAULT:
+            self.control_log.append(cmd)
+            self.fault_no = 0
+            return bytes([CMD_CLEAR_FAULT, 0x00, 0, 0, 0, 0, 0, 0])
 
         if self.fault_no:
             # 异常态下拒绝响应一切指令, 只有 B3 能恢复 [GIM §3.2.16]

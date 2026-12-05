@@ -4,10 +4,11 @@
     Transport(ABC)          -- 只负责收发字节, 不含协议语义
       ├─ CanTransport       -- python-can(默认 pcan 后端, PEAK PCAN-USB)
       └─ SimulatedTransport -- 见 simulator.py, 离线使用
-    GuardedTransport        -- 装饰器, 在 `send` 前强制执行只读白名单
+    GuardedTransport        -- 装饰器, 在 `send` 前按风险等级授权
 
-关键点: `GuardedTransport` 是本工程唯一能到达适配器的路径, 控制帧在
-`send()` 入口即被 SafetyViolation 拦截, 不会产生任何总线活动.
+关键点: `GuardedTransport` 是本工程唯一能到达适配器的路径, 高于当前授权等级的帧
+在 `send()` 入口即被 SafetyViolation 拦截. 它默认只放行只读帧; 运动与写入能力必须
+显式授予(`permission=Risk.MOTION` 等), 没有环境变量可以绕过.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 
 from .errors import TransportError
 from .frames import FRAME_LEN
-from .safety import assert_read_only
+from .safety import Risk, check_permission
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,15 @@ class Transport(ABC):
     def recv(self, timeout_s: float) -> CanFrame | None:
         """在 timeout 内收一帧, 超时返回 None."""
 
+    def drain(self, max_frames: int = 64) -> int:
+        """丢弃接收队列中的陈旧帧, 返回丢弃数量."""
+        dropped = 0
+        for _ in range(max_frames):
+            if self.recv(0) is None:
+                break
+            dropped += 1
+        return dropped
+
     def close(self) -> None:  # noqa: B027 - 默认无资源可释放
         """释放底层资源, 可重复调用."""
 
@@ -51,12 +61,13 @@ class Transport(ABC):
 
 
 class GuardedTransport(Transport):
-    """只读白名单装饰器: 任何非白名单帧在到达内层之前被拒绝."""
+    """风险分级闸门: 高于授权等级的帧在到达内层之前被拒绝."""
 
-    def __init__(self, inner: Transport) -> None:
+    def __init__(self, inner: Transport, permission: Risk = Risk.READ) -> None:
         if isinstance(inner, GuardedTransport):
             raise ValueError("GuardedTransport 不可重复包装")
         self._inner = inner
+        self.permission = Risk(permission)
         self.rejected: list[bytes] = []  # 记录被拒帧, 便于自检/测试
 
     @property
@@ -65,7 +76,7 @@ class GuardedTransport(Transport):
 
     def send(self, arbitration_id: int, data: bytes) -> None:
         try:
-            assert_read_only(data, context="GuardedTransport")
+            check_permission(data, self.permission, context="GuardedTransport")
         except Exception:
             self.rejected.append(bytes(data))
             raise
@@ -74,12 +85,19 @@ class GuardedTransport(Transport):
     def recv(self, timeout_s: float) -> CanFrame | None:
         return self._inner.recv(timeout_s)
 
+    def drain(self, max_frames: int = 64) -> int:
+        return self._inner.drain(max_frames)
+
     def close(self) -> None:
         self._inner.close()
 
 
 class CanTransport(Transport):
-    """基于 python-can 的真实 CAN 通道(默认 pcan / PCAN_USBBUS1)."""
+    """基于 python-can 的真实 CAN 通道(默认 pcan / PCAN_USBBUS1).
+
+    本类不做风险裁决: 它只是字节管道. 任何上总线的帧都必须经过
+    `GuardedTransport`, 由 `GimClient` 负责包装.
+    """
 
     def __init__(
         self,
@@ -117,9 +135,6 @@ class CanTransport(Transport):
         payload = bytes(data)
         if len(payload) != FRAME_LEN:
             raise TransportError(f"DLC 必须为 {FRAME_LEN}, 实际 {len(payload)}")
-        # 最后一道校验: 即使有人绕过 GuardedTransport 直接用本类, 控制帧也发不出去.
-        # 若将来确需控制能力, 必须显式删除这一行并走评审--这正是设计意图.
-        assert_read_only(payload, context="CanTransport.send")
         msg = self._can.Message(
             arbitration_id=int(arbitration_id),
             is_extended_id=False,

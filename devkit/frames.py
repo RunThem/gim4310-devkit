@@ -3,7 +3,6 @@
 本模块是**纯函数层**: 负责把数值变成 8 字节帧, 把应答帧变回数值.
 它不知道总线的存在, 也不判断该不该发--是否允许发送由 `safety.py` /
 `transport.GuardedTransport` 决定.
-
 字节序: LSB(DATA0 为最低字节)[GIM 表 2].
 帧长: DLC = 8, 标准数据帧 [GIM 表 1].
 """
@@ -186,9 +185,9 @@ def encode_read_indicator(ind_id: int) -> bytes:
     return make_frame(CMD_INDICATOR, ind_id, 0, 0, 0, 0, 0, 0)
 
 
-# --- 写入/控制帧编码(仅离线使用, devkit 不提供发送通道)-----------------------
+# --- 写入/控制帧编码(风险等级由 safety.py 裁决, 授权后可发送)-----------------
 def encode_write_config(conf_type: int, conf_id: int, value: int | float) -> bytes:
-    """离线编码: 修改配置项 [GIM §3.2.3]. 红色命令, 本工具永不发送."""
+    """修改配置项 [GIM §3.2.3]. 应答 RES 在 BYTE3."""
     if conf_type == CONFIG_FLOAT:
         payload = _f32_le(float(value))
     elif conf_type == 0x00:
@@ -199,50 +198,67 @@ def encode_write_config(conf_type: int, conf_id: int, value: int | float) -> byt
 
 
 def encode_write_param(para_id: int, value: int) -> bytes:
-    """离线编码: 修改参数项, 32 位无符号整数 [GIM §3.2.12]. 红色命令."""
+    """修改参数项, 32 位无符号整数 [GIM §3.2.12]. 应答 RES 在 BYTE2."""
     value = int(value)
     if not 0 <= value <= 0xFFFFFFFF:
         raise ConfigError("参数值必须是 32 位无符号整数")
     return make_frame(CMD_WRITE_PARAM, para_id, 0, 0, *struct.pack("<I", value))
 
 
+def encode_refresh_config() -> bytes:
+    """刷新配置, 使已修改的配置项生效 [GIM §3.2.2]."""
+    return make_frame(CMD_REFRESH_CONFIG, 0, 0, 0, 0, 0, 0, 0)
+
+
+def encode_reset_config() -> bytes:
+    """重置配置: 全部配置项回默认值 [GIM §3.2.1]. 破坏性."""
+    return make_frame(CMD_RESET_CONFIG, 0, 0, 0, 0, 0, 0, 0)
+
+
 def encode_start() -> bytes:
-    """离线编码: 启动电机 [GIM §3.2.5]. 红色命令."""
+    """启动电机 [GIM §3.2.5]."""
     return make_frame(CMD_START, 0, 0, 0, 0, 0, 0, 0)
 
 
 def encode_stop() -> bytes:
-    """离线编码: 停止电机 [GIM §3.2.6]. 红色命令."""
+    """停止电机 [GIM §3.2.6]. 安全帧."""
     return make_frame(CMD_STOP, 0, 0, 0, 0, 0, 0, 0)
 
 
 def encode_abort() -> bytes:
-    """离线编码: 中止控制 [GIM §3.2.11]. 红色命令."""
+    """中止当前控制指令 [GIM §3.2.11]. 安全帧."""
     return make_frame(CMD_ABORT, 0, 0, 0, 0, 0, 0, 0)
 
 
+def encode_clear_fault() -> bytes:
+    """消除异常 [GIM §3.2.16]. 异常态下电驱拒绝响应一切指令, 只有它能恢复."""
+    return make_frame(CMD_CLEAR_FAULT, 0, 0, 0, 0, 0, 0, 0)
+
+
 def encode_torque_control(torque_nm: float, duration_ms: int) -> bytes:
-    """离线编码: 力矩控制, float32 N·m + 24 位时长 ms [GIM §3.2.7]. 红色命令."""
+    """力矩控制, float32 N·m + 24 位时长 ms [GIM §3.2.7]."""
     return make_frame(CMD_TORQUE, *_f32_le(torque_nm), *_duration_bytes(duration_ms))
 
 
 def encode_speed_control(speed_rpm: float, duration_ms: int) -> bytes:
-    """离线编码: 速度控制, float32 RPM + 24 位时长 ms [GIM §3.2.8]. 红色命令."""
+    """速度控制, float32 RPM + 24 位时长 ms [GIM §3.2.8]."""
     return make_frame(CMD_SPEED, *_f32_le(speed_rpm), *_duration_bytes(duration_ms))
 
 
 def encode_position_control(pos_rad: float, duration_ms: int) -> bytes:
-    """离线编码: 位置控制, float32 rad(多圈)+ 24 位时长 ms [GIM §3.2.9]. 红色命令."""
+    """位置控制, float32 rad(多圈)+ 24 位时长 ms [GIM §3.2.9]."""
     return make_frame(CMD_POSITION, *_f32_le(pos_rad), *_duration_bytes(duration_ms))
 
 
 def encode_calibrate(cali_type: int) -> bytes:
-    """离线编码: 校准, 0=相序 / 1=编码器 [GIM §3.2.18]. 红色命令(电机会自行转动)."""
+    """校准, 0=相序 / 1=编码器 [GIM §3.2.18]. 校准中电机自行转动."""
+    if cali_type not in (0, 1):
+        raise ConfigError("CaliType 只能为 0(相序)或 1(编码器)")
     return make_frame(CMD_CALIBRATE, cali_type, 0, 0, 0, 0, 0, 0)
 
 
 def encode_upgrade_mode() -> bytes:
-    """离线编码: 进入升级模式, 电驱不回复 [GIM §3.2.19]. 红色命令."""
+    """进入升级模式, 电驱不回复 [GIM §3.2.19]."""
     return make_frame(CMD_UPGRADE, 0, 0, 0, 0, 0, 0, 0)
 
 

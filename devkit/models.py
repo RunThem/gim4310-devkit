@@ -193,6 +193,26 @@ INDICATOR_INDEX: dict[int, IndicatorSpec] = {i.ind_id: i for i in INDICATOR_SPEC
 # 默认快照读取的指标(AGENTS §7 第 7 步)
 DEFAULT_INDICATOR_IDS: tuple[int, ...] = (0x00, 0x01, 0x02, 0x13, 0x14)
 
+# 运动监视与协议闸门直接引用的编号
+IND_VBUS = 0x00
+IND_BOARD_TEMP = 0x01
+IND_MOTOR_TEMP = 0x02
+IND_IQ = 0x09
+IND_VQ = 0x0D
+IND_OUTPUT_ANGLE = 0x13   # 输出轴机械角, rad, 多圈
+IND_OUTPUT_RPM = 0x14     # 输出轴转速, RPM, float32
+
+CONF_INT = CONFIG_INT
+CONF_FLOAT = CONFIG_FLOAT
+CONF_POLE_PAIRS = 0x00
+CONF_GEAR_RATIO = 0x11
+CONF_DRIVE_ID = 0x12
+CONF_HOST_ID = 0x13
+CONF_ZERO_POS = 0x14
+CONF_BITRATE = 0x18
+CONF_PROTOCOL = 0x1C
+CONF_TORQUE_CONSTANT = 0x03   # ConfType = 0x01
+
 # --- 表 9 异常码 -------------------------------------------------------------
 FAULT_BITS: tuple[tuple[int, str], ...] = (
     (0x01, "FOC 频率过高"),

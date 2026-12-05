@@ -47,7 +47,7 @@ from .models import (
     indicator_spec,
     param_spec,
 )
-from .safety import SAFETY_BANNER, assert_read_only, forbidden_listing
+from .safety import assert_read_only, non_read_listing as forbidden_listing
 from .simulator import MockGimDrive, SimulatedTransport
 from .transport import CanTransport, GuardedTransport, detect_interfaces
 
@@ -309,7 +309,7 @@ def cmd_safety(args) -> int:
         }, ensure_ascii=False, indent=2))
         return EXIT_OK
 
-    print(SAFETY_BANNER)
+    print("安全约束: 按风险分级授权")
     print("\n允许发送(白名单, 纯查询):")
     for cmd, name in allowed:
         print(f"  + {cmd}  {name}")
@@ -483,7 +483,7 @@ def cmd_sim(args) -> int:
     client = GimClient(transport, drive.drive_id, dry_run=False, model=drive.model_params())
     print_header("simulator", file=sys.stderr if args.json else sys.stdout)
     if not args.json:
-        print(SAFETY_BANNER)
+        print("安全约束: 按风险分级授权")
         print()
 
     try:
@@ -524,7 +524,7 @@ def cmd_read(args) -> int:
     info_stream = sys.stderr if args.json else sys.stdout
     print_header(mode, drive_id=args.drive_id, bitrate=args.bitrate,
                  channel=args.channel, interface=args.interface, file=info_stream)
-    print(SAFETY_BANNER, file=info_stream)
+    print("安全约束: 按风险分级授权", file=info_stream)
     if not args.send:
         print("本次不会打开适配器, 不会发送任何帧. 要真正查询, 加 --send.", file=info_stream)
     print(file=info_stream)
@@ -564,7 +564,7 @@ def cmd_discover(args) -> int:
     info_stream = sys.stderr if args.json else sys.stdout
     print_header(mode, bitrate=args.bitrate, channel=args.channel,
                  interface=args.interface, file=info_stream)
-    print(SAFETY_BANNER, file=info_stream)
+    print("安全约束: 按风险分级授权", file=info_stream)
     print(
         f"设备发现: 仅发送 {len(PROBES)} 个探针帧, 它们在 MIT 解析下力矩为 0; "
         "不含控制, 写入, 标定, 升级命令.",

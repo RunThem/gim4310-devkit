@@ -14,9 +14,9 @@ from contextlib import redirect_stdout
 from devkit import frames
 from devkit.cli import main as cli_main
 from devkit.client import GimClient
-from devkit.errors import FaultActiveError, NoReplyError, ResponseError, SafetyViolation
+from devkit.errors import FaultActiveError, NoReplyError, ResponseError, SafetyViolation, TransportError
 from devkit.models import ModelParams, config_position_to_rad, describe_fault
-from devkit.safety import ALLOWED_COMMANDS, FORBIDDEN_COMMANDS, assert_read_only
+from devkit.safety import COMMAND_RISK, DISCOVERY_PROBES, Risk, assert_read_only
 from devkit.simulator import MockGimDrive, SimulatedTransport
 from devkit.transport import CanFrame, CanTransport, GuardedTransport, Transport
 
@@ -79,16 +79,18 @@ class FrameLayoutTest(unittest.TestCase):
 
 
 class SafetyGateTest(unittest.TestCase):
-    def test_allowed_commands_pass(self):
-        for cmd in ALLOWED_COMMANDS:
-            self.assertEqual(assert_read_only(bytes([cmd] + [0] * 7)), cmd)
+    def test_read_commands_pass_read_only_gate(self):
+        for cmd, risk in COMMAND_RISK.items():
+            if risk == Risk.READ:
+                self.assertEqual(assert_read_only(bytes([cmd] + [0] * 7)), cmd)
 
-    def test_every_forbidden_command_is_rejected(self):
-        for cmd in FORBIDDEN_COMMANDS:
-            with self.assertRaises(SafetyViolation):
-                assert_read_only(bytes([cmd] + [0] * 7))
+    def test_every_non_read_command_is_rejected_by_read_only_gate(self):
+        for cmd, risk in COMMAND_RISK.items():
+            if risk != Risk.READ:
+                with self.assertRaises(SafetyViolation):
+                    assert_read_only(bytes([cmd] + [0] * 7))
 
-    def test_guarded_transport_never_forwards(self):
+    def test_guarded_transport_default_never_forwards_control(self):
         inner = RecordingTransport()
         guard = GuardedTransport(inner)
         with self.assertRaises(SafetyViolation):
@@ -98,17 +100,34 @@ class SafetyGateTest(unittest.TestCase):
         self.assertEqual(inner.sent, [])
         self.assertEqual(len(guard.rejected), 2)
 
-    def test_guarded_transport_forwards_allowed(self):
+    def test_guarded_transport_permission_is_a_ceiling(self):
         inner = RecordingTransport()
-        guard = GuardedTransport(inner)
+        guard = GuardedTransport(inner, permission=Risk.MOTION)
         guard.send(0x01, frames.encode_get_version())
-        self.assertEqual(len(inner.sent), 1)
+        guard.send(0x01, frames.encode_start())
+        guard.send(0x01, frames.encode_speed_control(30, 500))
+        with self.assertRaises(SafetyViolation):
+            guard.send(0x01, frames.encode_write_param(0x04, 1))
+        with self.assertRaises(SafetyViolation):
+            guard.send(0x01, frames.encode_reset_config())
+        self.assertEqual(len(inner.sent), 3)
+        self.assertEqual(len(guard.rejected), 2)
+
+    def test_discovery_probes_pass_read_only_gate(self):
+        for probe in DISCOVERY_PROBES:
+            self.assertEqual(assert_read_only(probe), probe[0])
 
     def test_wrong_frame_length_rejected(self):
         with self.assertRaises(SafetyViolation):
             assert_read_only(b"\xB1\x00\x00")
 
-    def test_can_transport_guards_even_when_used_directly(self):
+    def test_unknown_command_is_rejected_at_any_permission(self):
+        guard = GuardedTransport(RecordingTransport(), permission=Risk.DESTRUCTIVE)
+        with self.assertRaises(SafetyViolation):
+            guard.send(0x01, bytes([0x00] + [0] * 7))
+
+    def test_can_transport_is_a_dumb_pipe(self):
+        """风险裁决只在 GuardedTransport; CanTransport 本身只校验帧长."""
         transport = CanTransport()
 
         class _FakeBus:
@@ -127,9 +146,8 @@ class SafetyGateTest(unittest.TestCase):
 
         transport._bus = _FakeBus()
         transport._can = _FakeCan
-        with self.assertRaises(SafetyViolation):
-            transport.send(0x01, frames.encode_torque_control(0.1, 200))
-        self.assertEqual(transport._bus.sent, [])
+        with self.assertRaises(TransportError):
+            transport.send(0x01, b"\x91\x00")
         transport.send(0x01, frames.encode_get_version())
         self.assertEqual(len(transport._bus.sent), 1)
 

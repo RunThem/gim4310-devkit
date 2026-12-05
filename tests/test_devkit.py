@@ -691,5 +691,181 @@ class NoReplyTest(unittest.TestCase):
         self.assertEqual(ctx.exception.attempts, 3)
 
 
+class CliSmokeTest(unittest.TestCase):
+    """全部走 `--sim` 或 `--dry-run`, 不打开适配器."""
+
+    def _run(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli_main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_status_on_simulator(self):
+        code, out, _ = self._run(["status", "--sim"])
+        self.assertEqual(code, 0)
+        self.assertIn("模拟器", out)
+        self.assertIn("异常状态 = 0x00", out)
+        self.assertIn("协议=GIM", out)
+
+    def test_status_json_is_parseable(self):
+        code, out, err = self._run(["status", "--sim", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["readings"][0]["key"], "fault")
+        self.assertIn("[链路]", err)  # 元信息走 stderr, stdout 只有 JSON
+
+    def test_defaults_need_no_arguments(self):
+        code, out, _ = self._run(["version", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("ID=0x201", out)
+        self.assertIn("B1 00 00 00 00 00 00 00", out)
+        self.assertIn("dry-run 未发送", out)
+
+    def test_dry_run_does_not_need_sim_or_hardware(self):
+        code, out, _ = self._run(["config", "get", "gear", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("84 00 11 00 00 00 00 00", out)
+
+    def test_spin_on_simulator(self):
+        code, out, _ = self._run(["spin", "--rpm", "30", "--seconds", "0.5", "--sim", "--run", "--countdown", "0"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("[结果] 正常", out)
+        self.assertIn("0x91 启动: RES = 0x00", out)
+        self.assertIn("0x92 停止: RES = 0x00", out)
+
+    def test_motion_without_run_is_refused(self):
+        for argv in (
+            ["spin", "--rpm", "30", "--seconds", "1", "--sim"],
+            ["move", "--rad", "1", "--sim"],
+            ["jog", "--deg", "15", "--sim"],
+            ["torque", "--nm", "0.05", "--sim"],
+            ["raw", "--hex", "91 00 00 00 00 00 00 00", "--sim"],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = self._run(argv)
+                self.assertEqual(code, 4)
+                self.assertIn("--run", err)
+
+    def test_motion_dry_run_prints_plan_without_countdown_or_bus(self):
+        code, out, _ = self._run(["spin", "--rpm", "30", "--seconds", "2", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("[计划]", out)
+        self.assertIn("94 00 00 F0 41 D0 07 00", out)
+        self.assertIn("停止 x2", out)
+        self.assertNotIn("[结果]", out)
+
+    def test_motion_over_limit_is_usage_error(self):
+        code, out, err = self._run(["spin", "--rpm", "400", "--seconds", "1", "--sim", "--run"])
+        self.assertEqual(code, 2)
+        self.assertIn("超过上限 300 RPM", err)
+        code, out, err = self._run(["spin", "--rpm", "400", "--seconds", "1", "--sim", "--run", "--max-rpm", "0"])
+        self.assertEqual(code, 2)
+        self.assertIn("必须为正数", err)
+        # 解锁开关只能把上限提到硬上限, 不能突破
+        self.assertEqual(sanitize_limits(max_rpm=600).max_rpm, 500)
+        self.assertEqual(sanitize_limits(max_duration_s=9999).max_duration_s, 120)
+        self.assertEqual(sanitize_limits(max_torque_nm=50).max_torque_nm, 2)
+
+    def test_move_requires_one_target(self):
+        for argv in (["move", "--sim", "--run"], ["move", "--rad", "1", "--deg", "5", "--sim", "--run"]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        cli_main(argv)
+
+    def test_config_get_by_alias_and_id(self):
+        code, out, _ = self._run(["config", "get", "gear", "--sim"])
+        self.assertEqual(code, 0)
+        self.assertIn("减速比 = 9", out)
+        code, out, _ = self._run(["config", "get", "1/0x03", "--sim"])
+        self.assertEqual(code, 0)
+        self.assertIn("转矩常数 = 0.45", out)
+
+    def test_config_set_needs_yes(self):
+        code, _, err = self._run(["config", "set", "gear", "11", "--sim"])
+        self.assertEqual(code, 4)
+        self.assertIn("--yes", err)
+        code, out, _ = self._run(["config", "set", "gear", "11", "--sim", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("回读: 11", out)
+
+    def test_link_config_needs_phrase(self):
+        code, _, err = self._run(["config", "set", "id", "5", "--sim", "--yes"])
+        self.assertEqual(code, 4)
+        self.assertIn("RELINK", err)
+        code, out, _ = self._run(["config", "set", "id", "5", "--sim", "--yes", "--confirm", "RELINK"])
+        self.assertEqual(code, 0)
+        self.assertIn("回读: 5", out)
+
+    def test_config_reset_needs_exact_phrase(self):
+        code, _, err = self._run(["config", "reset", "--sim", "--yes", "--confirm", "reset"])
+        self.assertEqual(code, 4)
+        code, out, _ = self._run(["config", "reset", "--sim", "--yes", "--confirm", "RESET"])
+        self.assertEqual(code, 0)
+        self.assertIn("RES = 0x00", out)
+
+    def test_param_set_and_dump(self):
+        code, out, _ = self._run(["param", "set", "0x04", "5", "--sim", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("回读: 5", out)
+        code, out, _ = self._run(["param", "dump", "--sim"])
+        self.assertEqual(code, 0)
+        self.assertIn("位置环 KP", out)
+
+    def test_stop_and_clear(self):
+        code, out, _ = self._run(["stop", "--sim"])
+        self.assertEqual(code, 0)
+        self.assertIn("0x92 停止: RES = 0x00", out)
+        code, _, err = self._run(["clear", "--sim"])
+        self.assertEqual(code, 4)
+        code, out, _ = self._run(["clear", "--sim", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("清除后异常码: 0x00", out)
+
+    def test_safety_and_list_commands(self):
+        code, out, _ = self._run(["safety"])
+        self.assertEqual(code, 0)
+        self.assertIn("--run", out)
+        self.assertIn("RELINK", out)
+        self.assertIn("CALIBRATE", out)
+        code, out, _ = self._run(["list", "commands"])
+        self.assertEqual(code, 0)
+        self.assertIn("0x92", out)
+        self.assertIn("安全", out)
+
+    def test_monitor_json(self):
+        code, out, _ = self._run(["monitor", "--sim", "--seconds", "0.1", "--hz", "50", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["rows"])
+        self.assertIn("0x14", payload["rows"][0])
+
+    def test_discover_dry_run(self):
+        code, out, _ = self._run(["discover", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("84 00 00 00 00 00 08 00", out)
+        self.assertIn("不会打开适配器", out)
+
+    def test_plan_reports_risk(self):
+        code, out, _ = self._run(["plan", "torque", "--nm", "0.1", "--duration", "200"])
+        self.assertEqual(code, 0)
+        self.assertIn("93 CD CC CC 3D C8 00 00", out)
+        self.assertIn("运动级", out)
+
+    def test_decode_feedback(self):
+        code, out, _ = self._run([
+            "decode", "--kind", "feedback", "--hex", "93 00 28 80 00 80 00 80",
+            "--kt", "0.006", "--gear", "100",
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("-126.56", out)
+
+    def test_missing_value_is_usage_error(self):
+        with self.assertRaises(SystemExit):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                cli_main(["spin", "--rpm", "30", "--dry-run"])
+
+
 if __name__ == "__main__":
     unittest.main()

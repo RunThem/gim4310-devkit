@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 import io
+import os
 import unittest
 from contextlib import redirect_stdout
 
-from devkit import frames
+os.environ.setdefault("GIM_DEVKIT_NO_HARDWARE", "1")  # 必须先于 devkit 导入
+
+from devkit import frames  # noqa: E402
 from devkit.cli import main as cli_main
 from devkit.discovery import (
     IDENTIFY_ITEMS,
@@ -183,20 +186,30 @@ class IdentifyTest(unittest.TestCase):
 
 class DiscoverCliTest(unittest.TestCase):
     def test_dry_run_does_not_touch_bus(self) -> None:
+        """`discover` 默认真正扫描; 测试必须带 --dry-run, 否则会向真实总线发探针."""
         buffer = io.StringIO()
         with redirect_stdout(buffer):
-            code = cli_main(["discover", "--bitrate", "1M"])
+            code = cli_main(["discover", "--bitrate", "1M", "--dry-run"])
         out = buffer.getvalue()
         self.assertEqual(code, 0)
         self.assertIn("dry-run", out)
         self.assertIn("84 00 00 00 00 00 08 00", out)
-        self.assertIn("本次不会打开适配器", out)
+        self.assertIn("不会打开适配器", out)
 
     def test_bad_range_exits_with_config_error(self) -> None:
         buffer = io.StringIO()
         with redirect_stdout(buffer):
-            code = cli_main(["discover", "--bitrate", "1M", "--range", "0x800-0x801"])
+            code = cli_main(["discover", "--bitrate", "1M", "--range", "0x800-0x801", "--dry-run"])
         self.assertEqual(code, 2)
+
+    def test_hardware_guard_blocks_adapter_open(self) -> None:
+        """测试环境下适配器一律打不开; 这是不小心漏掉 --sim/--dry-run 时的最后一道闸."""
+        from devkit.errors import TransportError
+        from devkit.transport import CanTransport
+
+        self.assertEqual(os.environ["GIM_DEVKIT_NO_HARDWARE"], "1")
+        with self.assertRaises(TransportError):
+            CanTransport().open()
 
 
 if __name__ == "__main__":  # pragma: no cover

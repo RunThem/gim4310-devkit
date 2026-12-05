@@ -10,8 +10,12 @@
 
 from __future__ import annotations
 
+import os
 import unittest
-from devkit import frames
+
+os.environ.setdefault("GIM_DEVKIT_NO_HARDWARE", "1")  # 必须先于 devkit 导入
+
+from devkit import frames  # noqa: E402
 from devkit.client import GimClient
 from devkit.errors import ConfigError, FaultActiveError
 from devkit.motion import MIN_MOVE_S, MotionRunner

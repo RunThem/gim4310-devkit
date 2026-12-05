@@ -1,10 +1,10 @@
-"""离线模拟电驱（不接硬件时使用）。
+"""离线模拟电驱(不接硬件时使用).
 
-存在意义：让 devkit 的解析/流程可以在没有电驱、也没有 CAN 适配器的机器上
-被验证。模拟器只实现**白名单内的只读命令**的应答；即便有人绕过安全层，
-写入类命令也只返回成功码而不改变任何"物理状态"——因为它本来就没有电机。
+存在意义: 让 devkit 的解析/流程可以在没有电驱, 也没有 CAN 适配器的机器上
+被验证. 模拟器只实现**白名单内的只读命令**的应答; 即便有人绕过安全层,
+写入类命令也只返回成功码而不改变任何"物理状态"--因为它本来就没有电机.
 
-所有模拟值都标注为模拟值，不得当作实机参数引用（AGENTS 待确认清单 Q1/Q2/Q6）。
+所有模拟值都标注为模拟值, 不得当作实机参数引用(AGENTS 待确认清单 Q1/Q2/Q6).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from .frames import (
 from .models import CONFIG_FLOAT
 from .transport import CanFrame, Transport
 
-#: 模拟机型参数（占位值，非实机数据）
+#: 模拟机型参数(占位值, 非实机数据)
 SIM_CONFIGS: dict[tuple[int, int], int | float] = {
     (0x00, 0x00): 14,        # 极对数
     (0x00, 0x01): 10,        # 额定电流 A
@@ -41,8 +41,8 @@ SIM_CONFIGS: dict[tuple[int, int], int | float] = {
     (0x00, 0x11): 9,         # 减速比
     (0x00, 0x12): 0x01,      # 电驱 CAN ID
     (0x00, 0x13): 0x00,      # 上位机 CAN ID
-    (0x00, 0x14): 0,         # 零点位置（16 位）
-    (0x00, 0x15): 0,         # 断电位置（16 位）
+    (0x00, 0x14): 0,         # 零点位置(16 位)
+    (0x00, 0x15): 0,         # 断电位置(16 位)
     (0x00, 0x16): 52,        # 过压门限 V
     (0x00, 0x17): 20,        # 低压门限 V
     (0x00, 0x18): 1_000_000, # CAN 波特率
@@ -86,7 +86,7 @@ SIM_INDICATORS: dict[int, float] = {
 
 @dataclass
 class MockGimDrive:
-    """一个只读可应答的假电驱。"""
+    """一个只读可应答的假电驱."""
 
     drive_id: int = 0x01
     host_id: int = 0x00
@@ -99,11 +99,11 @@ class MockGimDrive:
     indicators: dict[int, float] = field(
         default_factory=lambda: dict({i: SIM_INDICATORS.get(i, 0.0) for i in range(0x16)})
     )
-    #: 非白名单命令的"应答"，仅用于证明安全层拦截有效（正常情况下永远不会触发）
+    #: 非白名单命令的"应答", 仅用于证明安全层拦截有效(正常情况下永远不会触发)
     touch_write_commands: list[int] = field(default_factory=list)
 
     def handle(self, frame: bytes) -> bytes | None:
-        """处理一帧请求，返回应答帧；未知命令返回 None（电驱不回复）。"""
+        """处理一帧请求, 返回应答帧; 未知命令返回 None(电驱不回复)."""
         data = bytes(frame)
         if len(data) != FRAME_LEN:
             return None
@@ -141,7 +141,7 @@ class MockGimDrive:
                 return bytes([CMD_INDICATOR, ind_id, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00])
             return bytes([CMD_INDICATOR, ind_id, 0x00, 0x00]) + struct.pack("<f", float(value))
 
-        # 以下分支在正常路径下不可达：GuardedTransport 已在 send 前拒绝
+        # 以下分支在正常路径下不可达: GuardedTransport 已在 send 前拒绝
         if cmd in (0x81, 0x82, 0x83, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0xA1, 0xB3, 0xB5, 0xC1):
             self.touch_write_commands.append(cmd)
             return bytes([cmd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
@@ -149,7 +149,7 @@ class MockGimDrive:
         return None
 
     def model_params(self):
-        """从模拟配置里取减速比与转矩常数，构造 ModelParams。"""
+        """从模拟配置里取减速比与转矩常数, 构造 ModelParams."""
         from .models import ModelParams
 
         return ModelParams(
@@ -159,7 +159,7 @@ class MockGimDrive:
 
 
 class SimulatedTransport(Transport):
-    """把 MockGimDrive 包装成 Transport；发送即产生待收应答。"""
+    """把 MockGimDrive 包装成 Transport; 发送即产生待收应答."""
 
     def __init__(self, drive: MockGimDrive | None = None, latency_s: float = 0.0) -> None:
         self.drive = drive or MockGimDrive()
@@ -174,10 +174,10 @@ class SimulatedTransport(Transport):
         payload = bytes(data)
         self.sent.append(CanFrame(int(arbitration_id), payload))
         if int(arbitration_id) != self.drive.drive_id:
-            return  # 目标 ID 不符，模拟电驱不应答
+            return  # 目标 ID 不符, 模拟电驱不应答
         reply = self.drive.handle(payload)
         if reply is not None:
-            # 应答报文 ID 未在手册中定义（AGENTS §6-5），模拟器采用电驱 ID
+            # 应答报文 ID 未在手册中定义(AGENTS §6-5), 模拟器采用电驱 ID
             self._pending.append(CanFrame(self.drive.drive_id, bytes(reply), time.monotonic()))
 
     def recv(self, timeout_s: float) -> CanFrame | None:

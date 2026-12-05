@@ -1,12 +1,12 @@
-"""只读客户端：把帧编解码、超时重试、安全闸门组装成可用的 API。
+"""只读客户端: 把帧编解码, 超时重试, 安全闸门组装成可用的 API.
 
-对外只暴露白名单内的 5 类查询。力矩/速度/位置/启动/停止等**没有对应方法**，
-因为本工具不承担控制职责；离线编码函数在 `frames.py`，且不具备发送通道。
+对外只暴露白名单内的 5 类查询. 力矩/速度/位置/启动/停止等**没有对应方法**,
+因为本工具不承担控制职责; 离线编码函数在 `frames.py`, 且不具备发送通道.
 
-三条硬约束落在代码里：
-1. `_exchange` 发送前调用 `assert_read_only`，传输层 `GuardedTransport` 再查一次；
-2. `dry_run=True` 时**根本不碰传输层**，只返回"计划帧"；
-3. `ensure_no_fault()` 在发任何非 B2 帧之前先读异常（AGENTS §2.1 / §2.3-1）。
+三条硬约束落在代码里:
+1. `_exchange` 发送前调用 `assert_read_only`, 传输层 `GuardedTransport` 再查一次;
+2. `dry_run=True` 时**根本不碰传输层**, 只返回"计划帧";
+3. `ensure_no_fault()` 在发任何非 B2 帧之前先读异常(AGENTS §2.1 / §2.3-1).
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from .transport import GuardedTransport, Transport
 
 @dataclass
 class Exchange:
-    """一次请求/应答的完整记录，dry-run 时 sent=False。"""
+    """一次请求/应答的完整记录, dry-run 时 sent=False."""
 
     label: str
     request: bytes
@@ -60,7 +60,7 @@ class Exchange:
 
 @dataclass
 class Reading:
-    """一次查询的结果；`error` 非空表示该项失败（但序列可继续）。"""
+    """一次查询的结果; `error` 非空表示该项失败(但序列可继续)."""
 
     key: str
     name: str
@@ -81,7 +81,7 @@ class Reading:
 
 
 class GimClient:
-    """GIM 协议只读客户端。"""
+    """GIM 协议只读客户端."""
 
     def __init__(
         self,
@@ -124,7 +124,7 @@ class GimClient:
 
     @property
     def reply_ids(self) -> set[int]:
-        """可接受的应答报文 ID。手册未定义，故同时接受电驱 ID 与上位机 ID。"""
+        """可接受的应答报文 ID. 手册未定义, 故同时接受电驱 ID 与上位机 ID."""
         ids = {self.drive_id}
         if self.host_id is not None:
             ids.add(self.host_id)
@@ -162,7 +162,7 @@ class GimClient:
             if reply is not None:
                 return Exchange(label, request, reply, True, (time.monotonic() - started) * 1000.0)
         raise NoReplyError(
-            f"等待 0x{expect_cmd:02X} 应答超时（{self.timeout_s * 1000:.0f} ms × {attempts} 次）",
+            f"等待 0x{expect_cmd:02X} 应答超时({self.timeout_s * 1000:.0f} ms × {attempts} 次)",
             request,
             attempts,
         )
@@ -172,7 +172,7 @@ class GimClient:
         res = frames.res_code(frame)
         if res != 0:
             raise ResponseError(
-                f"0x{cmd:02X} 应答失败：{frames.describe_res(res)}（RES=0x{res:02X}）",
+                f"0x{cmd:02X} 应答失败: {frames.describe_res(res)}(RES=0x{res:02X})",
                 res,
                 frame,
             )
@@ -182,31 +182,31 @@ class GimClient:
         request = frames.encode_get_version()
         ex = self._exchange(request, "获取版本", frames.CMD_VERSION)
         if not ex.sent:
-            return Reading("version", "固件版本", None, "", ex, "dry-run：未发送，仅显示计划帧", "hex8")
+            return Reading("version", "固件版本", None, "", ex, "dry-run: 未发送, 仅显示计划帧", "hex8")
         self._check(ex.reply, frames.CMD_VERSION)
         value = frames.decode_version_reply(ex.reply)
         return Reading(
             "version", "固件版本", value, "", ex,
-            "版本号编码手册未定义，仅按 32 位无符号整数呈现", "hex8",
+            "版本号编码手册未定义, 仅按 32 位无符号整数呈现", "hex8",
         )
 
     def read_fault(self) -> Reading:
         request = frames.encode_get_fault()
         ex = self._exchange(request, "获取异常", frames.CMD_FAULT)
         if not ex.sent:
-            return Reading("fault", "异常状态", None, "", ex, "dry-run：未发送，仅显示计划帧", "hex2")
+            return Reading("fault", "异常状态", None, "", ex, "dry-run: 未发送, 仅显示计划帧", "hex2")
         self._check(ex.reply, frames.CMD_FAULT)
         value = frames.decode_fault_reply(ex.reply)
         return Reading("fault", "异常状态", value, "", ex, describe_fault(value), "hex2")
 
     def ensure_no_fault(self) -> Reading:
-        """先读异常；非 0 则拒绝继续（AGENTS §2.1 / §2.3-1）。"""
+        """先读异常; 非 0 则拒绝继续(AGENTS §2.1 / §2.3-1)."""
         reading = self.read_fault()
         if reading.exchange.sent and reading.value not in (0, None):
             fault_no = int(reading.value)
             raise FaultActiveError(
-                f"电驱处于异常态（0x{fault_no:02X}：{describe_fault(fault_no)}），"
-                "异常未排除前不发送其它帧；先定位根因，不要直接 0xB3 清除",
+                f"电驱处于异常态(0x{fault_no:02X}: {describe_fault(fault_no)}),"
+                "异常未排除前不发送其它帧; 先定位根因, 不要直接 0xB3 清除",
                 fault_no,
             )
         return reading
@@ -219,7 +219,7 @@ class GimClient:
         request = frames.encode_read_config(conf_type, conf_id)
         ex = self._exchange(request, f"获取配置项 {name}", frames.CMD_READ_CONFIG)
         if not ex.sent:
-            return Reading(key, name, None, unit, ex, "dry-run：未发送，仅显示计划帧")
+            return Reading(key, name, None, unit, ex, "dry-run: 未发送, 仅显示计划帧")
         self._check(ex.reply, frames.CMD_READ_CONFIG)
 
         value = frames.decode_config_value(ex.reply, conf_type)
@@ -227,9 +227,9 @@ class GimClient:
         if spec is not None and spec.position_16bit:
             raw16 = int(value) & 0xFFFF
             notes.append(
-                f"16 位原值 {raw16}，按全周映射 = {config_position_to_rad(value):.4f} rad"
+                f"16 位原值 {raw16}, 按全周映射 = {config_position_to_rad(value):.4f} rad"
             )
-        return Reading(key, name, value, unit, ex, "；".join(notes))
+        return Reading(key, name, value, unit, ex, ";".join(notes))
 
     def read_param(self, para_id: int) -> Reading:
         spec = param_spec(para_id)
@@ -237,7 +237,7 @@ class GimClient:
         request = frames.encode_read_param(para_id)
         ex = self._exchange(request, f"获取参数项 {name}", frames.CMD_READ_PARAM)
         if not ex.sent:
-            return Reading(f"param.{para_id:02X}", name, None, "", ex, "dry-run：未发送，仅显示计划帧")
+            return Reading(f"param.{para_id:02X}", name, None, "", ex, "dry-run: 未发送, 仅显示计划帧")
         self._check(ex.reply, frames.CMD_READ_PARAM)
         value = frames.decode_param_value(ex.reply)
         return Reading(f"param.{para_id:02X}", name, value, "", ex, "32 位无符号整数")
@@ -249,7 +249,7 @@ class GimClient:
         request = frames.encode_read_indicator(ind_id)
         ex = self._exchange(request, f"获取指标项 {name}", frames.CMD_INDICATOR)
         if not ex.sent:
-            return Reading(f"ind.{ind_id:02X}", name, None, unit, ex, "dry-run：未发送，仅显示计划帧")
+            return Reading(f"ind.{ind_id:02X}", name, None, unit, ex, "dry-run: 未发送, 仅显示计划帧")
         self._check(ex.reply, frames.CMD_INDICATOR)
         value = frames.decode_indicator_value(ex.reply)
         note = spec.note if spec else ""
@@ -262,11 +262,11 @@ class GimClient:
         full: bool = False,
         indicator_ids: tuple[int, ...] | None = None,
     ) -> list[Reading]:
-        """按 AGENTS §7 的顺序做一次只读体检。
+        """按 AGENTS §7 的顺序做一次只读体检.
 
-        顺序：B2 异常 → B1 版本 → 安全配置 → 机型参数 → 实时指标。
-        异常非 0 时抛 FaultActiveError（此时不继续发帧）。
-        单项失败不中断整体，失败信息记在 Reading.error。
+        顺序: B2 异常 → B1 版本 → 安全配置 → 机型参数 → 实时指标.
+        异常非 0 时抛 FaultActiveError(此时不继续发帧).
+        单项失败不中断整体, 失败信息记在 Reading.error.
         """
         readings: list[Reading] = [self.ensure_no_fault()]
         readings.append(self._safe("version", "固件版本", self.read_version))

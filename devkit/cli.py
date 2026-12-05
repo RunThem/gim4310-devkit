@@ -1,10 +1,10 @@
-"""命令行界面。
+"""命令行界面.
 
-设计要点：
-- 任何涉及总线的子命令都默认 **dry-run**，只打印计划帧，不打开适配器；
-- 只有显式加 `--send` 才会构造 CanTransport，且发送前仍受只读白名单约束；
-- `--id` / `--bitrate` 均为必填，杜绝"盲扫 ID 段"（AGENTS §2.1）；
-- 控制类命令没有 CLI 入口，只有离线编码子命令 `plan`，其输出明确标注"不发送"。
+设计要点:
+- 任何涉及总线的子命令都默认 **dry-run**, 只打印计划帧, 不打开适配器;
+- 只有显式加 `--send` 才会构造 CanTransport, 且发送前仍受只读白名单约束;
+- `--id` / `--bitrate` 均为必填, 杜绝"盲扫 ID 段"(AGENTS §2.1);
+- 控制类命令没有 CLI 入口, 只有离线编码子命令 `plan`, 其输出明确标注"不发送".
 """
 
 from __future__ import annotations
@@ -60,12 +60,12 @@ def _utf8_stdio() -> None:
 
 
 def _int_auto(text: str) -> int:
-    """接受 `1`、`0x01`、`01` 三种写法。"""
+    """接受 `1`, `0x01`, `01` 三种写法."""
     raw = str(text).strip()
     try:
         return int(raw, 0) if raw.lower().startswith("0x") else int(raw)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"不是合法整数：{text}") from exc
+        raise argparse.ArgumentTypeError(f"不是合法整数: {text}") from exc
 
 
 def _bitrate(text: str) -> int:
@@ -78,9 +78,9 @@ def _bitrate(text: str) -> int:
     try:
         value = int(float(raw) * multiplier)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"不是合法波特率：{text}") from exc
+        raise argparse.ArgumentTypeError(f"不是合法波特率: {text}") from exc
     if not 10_000 <= value <= 1_000_000:
-        raise argparse.ArgumentTypeError("GIM 手册要求波特率 ≤ 1 Mbps，且不应低于 10 kbps")
+        raise argparse.ArgumentTypeError("GIM 手册要求波特率 ≤ 1 Mbps, 且不应低于 10 kbps")
     return value
 
 
@@ -90,7 +90,7 @@ def _hex_bytes(text: str) -> bytes:
     try:
         return bytes(int(token, 16) for token in tokens)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"不是合法十六进制帧：{text}") from exc
+        raise argparse.ArgumentTypeError(f"不是合法十六进制帧: {text}") from exc
 
 
 def _item_list(text: str) -> tuple[int, ...]:
@@ -99,7 +99,7 @@ def _item_list(text: str) -> tuple[int, ...]:
 
 
 def _display_width(text: object) -> int:
-    """终端显示宽度（CJK 全角字符计 2 列），用于对齐表格。"""
+    """终端显示宽度(CJK 全角字符计 2 列), 用于对齐表格."""
     from unicodedata import east_asian_width
 
     return sum(2 if east_asian_width(char) in ("W", "F") else 1 for char in str(text))
@@ -113,10 +113,10 @@ def _pad(text: object, width: int) -> str:
 # --- 输出 --------------------------------------------------------------------
 def format_value(reading: Reading) -> str:
     if reading.value is None:
-        return "—"
+        return "-"
     value = reading.value
     if reading.fmt == "hex8":
-        return f"0x{int(value):08X}（十进制 {int(value)}）"
+        return f"0x{int(value):08X}(十进制 {int(value)})"
     if reading.fmt == "hex2":
         return f"0x{int(value):02X}"
     text = f"{value:.6g}" if isinstance(value, float) else str(value)
@@ -143,23 +143,23 @@ def reading_payload(reading: Reading) -> dict:
 def print_readings(readings: list[Reading], *, show_frames: bool, verbose: bool) -> None:
     for reading in readings:
         if reading.error:
-            print(f"  × {reading.name}：{reading.error}")
+            print(f"  × {reading.name}: {reading.error}")
             if show_frames and reading.exchange.request:
-                print(f"      请求帧：{reading.exchange.request_hex}")
+                print(f"      请求帧: {reading.exchange.request_hex}")
             continue
         if not reading.sent:
-            print(f"  · {reading.name} = —  [dry-run 未发送]")
-            print(f"      计划帧：{reading.exchange.request_hex}")
+            print(f"  · {reading.name} = -  [dry-run 未发送]")
+            print(f"      计划帧: {reading.exchange.request_hex}")
             continue
 
         print(f"  · {reading.name} = {format_value(reading)}")
         if reading.note:
-            print(f"      说明：{reading.note}")
+            print(f"      说明: {reading.note}")
         if show_frames or verbose:
-            print(f"      请求帧：{reading.exchange.request_hex}")
-            print(f"      应答帧：{reading.exchange.reply_hex}")
+            print(f"      请求帧: {reading.exchange.request_hex}")
+            print(f"      应答帧: {reading.exchange.reply_hex}")
             if reading.exchange.latency_ms is not None:
-                print(f"      往返：{reading.exchange.latency_ms:.2f} ms")
+                print(f"      往返: {reading.exchange.latency_ms:.2f} ms")
 
 
 def summarize(readings: list[Reading]) -> tuple[int, int, int, int]:
@@ -171,18 +171,18 @@ def summarize(readings: list[Reading]) -> tuple[int, int, int, int]:
 
 def print_summary(readings: list[Reading]) -> None:
     total, sent, dry, failed = summarize(readings)
-    detail = f"已发送 {sent}，dry-run {dry}" if dry else f"已发送 {sent}"
-    print(f"\n共 {total} 项：{detail}，失败 {failed}")
+    detail = f"已发送 {sent}, dry-run {dry}" if dry else f"已发送 {sent}"
+    print(f"\n共 {total} 项: {detail}, 失败 {failed}")
 
 
 def print_header(mode: str, *, drive_id: int | None = None, bitrate: int | None = None,
                  channel: str | None = None, interface: str | None = None,
                  file=None) -> None:
     file = file or sys.stdout
-    labels = {"dry-run": "只读 / dry-run（不打开总线、不发送任何帧）",
-              "can": "只读 / 已发送（仅白名单查询帧）",
-              "simulator": "模拟器（无硬件、无总线）",
-              "offline": "离线（不涉及总线）"}
+    labels = {"dry-run": "只读 / dry-run(不打开总线, 不发送任何帧)",
+              "can": "只读 / 已发送(仅白名单查询帧)",
+              "simulator": "模拟器(无硬件, 无总线)",
+              "offline": "离线(不涉及总线)"}
     print(f"[模式] {labels.get(mode, mode)}", file=file)
     if drive_id is not None:
         print(
@@ -196,7 +196,7 @@ def collect(client: GimClient, args) -> list[Reading]:
     readings: list[Reading] = []
     gate_applied = client.exchange_enabled and args.command not in ("fault", "snapshot")
     if gate_applied:
-        # AGENTS §2.1：发任何查询前先读异常，异常态一律停手
+        # AGENTS §2.1: 发任何查询前先读异常, 异常态一律停手
         readings.append(client.ensure_no_fault())
 
     if args.command == "version":
@@ -242,13 +242,13 @@ def cmd_ports(args) -> int:
         print(json.dumps({"ok": True, "interfaces": configs}, ensure_ascii=False, indent=2))
         return EXIT_OK
     if not configs:
-        print("未枚举到任何 CAN 后端/通道。检查适配器连接与驱动安装。")
+        print("未枚举到任何 CAN 后端/通道. 检查适配器连接与驱动安装.")
         return EXIT_OK
-    print(f"枚举到 {len(configs)} 个可用 CAN 配置（未打开总线、未发送帧）：")
+    print(f"枚举到 {len(configs)} 个可用 CAN 配置(未打开总线, 未发送帧):")
     for index, config in enumerate(configs, 1):
         fields = "  ".join(f"{key}={value}" for key, value in config.items())
         print(f"  {index}. {fields}")
-    print("\n提示：本机实测适配器为 PEAK PCAN-USB，通道通常为 PCAN_USBBUS1，后端 pcan。")
+    print("\n提示: 本机实测适配器为 PEAK PCAN-USB, 通道通常为 PCAN_USBBUS1, 后端 pcan.")
     return EXIT_OK
 
 
@@ -301,20 +301,20 @@ def cmd_safety(args) -> int:
         return EXIT_OK
 
     print(SAFETY_BANNER)
-    print("\n允许发送（白名单，纯查询）：")
+    print("\n允许发送(白名单, 纯查询):")
     for cmd, name in allowed:
         print(f"  + {cmd}  {name}")
-    print("\n硬拒绝（无发送通道，命中即抛 SafetyViolation）：")
+    print("\n硬拒绝(无发送通道, 命中即抛 SafetyViolation):")
     for cmd, name, risk in forbidden:
-        print(f"  − 0x{cmd:02X}  {name}：{risk}")
-    print("\n说明：拒绝发生在传输层的 send() 入口，帧不可能到达适配器；没有解锁开关。")
+        print(f"  − 0x{cmd:02X}  {name}: {risk}")
+    print("\n说明: 拒绝发生在传输层的 send() 入口, 帧不可能到达适配器; 没有解锁开关.")
     return EXIT_OK
 
 
 def cmd_decode(args) -> int:
     data = args.hex
     if len(data) != frames.FRAME_LEN:
-        raise ConfigError(f"帧必须为 8 字节，实际 {len(data)} 字节")
+        raise ConfigError(f"帧必须为 8 字节, 实际 {len(data)} 字节")
     model = None
     if args.kt is not None or args.gear is not None:
         if args.kt is None or args.gear is None:
@@ -340,72 +340,72 @@ def cmd_decode(args) -> int:
         if args.json:
             print(json.dumps({"ok": True, **payload}, ensure_ascii=False, indent=2))
             return EXIT_OK
-        print(f"帧：{frames.hexdump(data)}")
-        print(f"类型：0x{feedback.command:02X} 控制帧应答（RES=0x{feedback.res_code:02X}）")
-        print(f"温度：{feedback.temp_c} ℃")
-        print(f"位置：{feedback.pos_int} → {feedback.pos_rad:.6f} rad（±12.5 rad 映射）")
-        print(f"速度：{feedback.speed_int} → {feedback.speed_rad_s:.6f} rad/s（折算 {feedback.speed_rpm:.2f} RPM）")
-        torque_text = "未提供 Kt/GR，不换算" if feedback.torque_nm is None else f"{feedback.torque_nm:.6f} N·m"
-        print(f"力矩：{feedback.torque_int} → {torque_text}")
+        print(f"帧: {frames.hexdump(data)}")
+        print(f"类型: 0x{feedback.command:02X} 控制帧应答(RES=0x{feedback.res_code:02X})")
+        print(f"温度: {feedback.temp_c} ℃")
+        print(f"位置: {feedback.pos_int} → {feedback.pos_rad:.6f} rad(±12.5 rad 映射)")
+        print(f"速度: {feedback.speed_int} → {feedback.speed_rad_s:.6f} rad/s(折算 {feedback.speed_rpm:.2f} RPM)")
+        torque_text = "未提供 Kt/GR, 不换算" if feedback.torque_nm is None else f"{feedback.torque_nm:.6f} N·m"
+        print(f"力矩: {feedback.torque_int} → {torque_text}")
         if feedback.note:
-            print(f"说明：{feedback.note}")
-        print("提示：速度单位手册自相矛盾（AGENTS §6-4），高速闭环勿用此 12 位反馈。")
+            print(f"说明: {feedback.note}")
+        print("提示: 速度单位手册自相矛盾(AGENTS §6-4), 高速闭环勿用此 12 位反馈.")
         return EXIT_OK
 
     cmd = args.cmd if args.cmd is not None else data[0]
     payload: dict = {"kind": "reply", "command": f"0x{data[0]:02X}", "res": f"0x{frames.res_code(data):02X}"}
-    lines = [f"帧：{frames.hexdump(data)}", f"命令字：0x{data[0]:02X}"]
+    lines = [f"帧: {frames.hexdump(data)}", f"命令字: 0x{data[0]:02X}"]
 
     if cmd == frames.CMD_VERSION:
         version = frames.decode_version_reply(data)
         payload["version"] = version
-        lines.append(f"版本号：0x{version:08X}（十进制 {version}）")
-        lines.append("说明：版本号编码手册未定义，待实测确认")
+        lines.append(f"版本号: 0x{version:08X}(十进制 {version})")
+        lines.append("说明: 版本号编码手册未定义, 待实测确认")
     elif cmd == frames.CMD_FAULT:
         fault_no = frames.decode_fault_reply(data)
         payload["fault_no"] = fault_no
         payload["fault_text"] = describe_fault(fault_no)
-        lines.append(f"异常码：0x{fault_no:02X}（{describe_fault(fault_no)}）")
+        lines.append(f"异常码: 0x{fault_no:02X}({describe_fault(fault_no)})")
     elif cmd in (frames.CMD_READ_CONFIG, frames.CMD_WRITE_CONFIG):
         conf_type, conf_id = data[1], data[2]
         spec = config_spec(conf_type, conf_id)
         res = frames.res_code(data)
         payload.update({"conf_type": conf_type, "conf_id": conf_id, "res_code": res})
-        lines.append(f"配置项：ConfType=0x{conf_type:02X} ConfID=0x{conf_id:02X}"
-                     f"{'（' + spec.name + '）' if spec else ''}")
-        lines.append(f"响应码：0x{res:02X}（{frames.describe_res(res)}）")
+        lines.append(f"配置项: ConfType=0x{conf_type:02X} ConfID=0x{conf_id:02X}"
+                     f"{'(' + spec.name + ')' if spec else ''}")
+        lines.append(f"响应码: 0x{res:02X}({frames.describe_res(res)})")
         if res == 0:
             value = frames.decode_config_value(data, conf_type)
             payload["value"] = value
             unit = spec.unit if spec else ""
-            lines.append(f"取值：{value:.6g} {unit}".rstrip())
+            lines.append(f"取值: {value:.6g} {unit}".rstrip())
             if spec and spec.position_16bit:
-                lines.append(f"（16 位原值 {int(value) & 0xFFFF} → 全周映射 {config_position_to_rad(value):.4f} rad）")
+                lines.append(f"(16 位原值 {int(value) & 0xFFFF} → 全周映射 {config_position_to_rad(value):.4f} rad)")
     elif cmd in (frames.CMD_READ_PARAM, frames.CMD_WRITE_PARAM):
         para_id = data[1]
         spec = param_spec(para_id)
         res = frames.res_code(data)
         payload.update({"para_id": para_id, "res_code": res})
-        lines.append(f"参数项：0x{para_id:02X}{'（' + spec.name + '）' if spec else ''}")
-        lines.append(f"响应码：0x{res:02X}（{frames.describe_res(res)}）")
+        lines.append(f"参数项: 0x{para_id:02X}{'(' + spec.name + ')' if spec else ''}")
+        lines.append(f"响应码: 0x{res:02X}({frames.describe_res(res)})")
         if res == 0:
             value = frames.decode_param_value(data)
             payload["value"] = value
-            lines.append(f"取值：{value}（32 位无符号）")
+            lines.append(f"取值: {value}(32 位无符号)")
     elif cmd in (frames.CMD_INDICATOR, frames.CMD_CALIBRATE):
         ind_id = data[1]
         spec = indicator_spec(ind_id)
         res = frames.res_code(data)
         payload.update({"ind_id": ind_id, "res_code": res})
-        lines.append(f"指标项：0x{ind_id:02X}{'（' + spec.name + '）' if spec else ''}")
-        lines.append(f"响应码：0x{res:02X}（{frames.describe_res(res)}）")
+        lines.append(f"指标项: 0x{ind_id:02X}{'(' + spec.name + ')' if spec else ''}")
+        lines.append(f"响应码: 0x{res:02X}({frames.describe_res(res)})")
         if res == 0:
             value = frames.decode_indicator_value(data)
             payload["value"] = value
-            lines.append(f"取值：{value:.6g} {spec.unit if spec else ''}".rstrip())
+            lines.append(f"取值: {value:.6g} {spec.unit if spec else ''}".rstrip())
     else:
-        lines.append(f"响应码：0x{frames.res_code(data):02X}（{frames.describe_res(frames.res_code(data))}）")
-        lines.append("该命令字无结构化解码，仅显示原始字节")
+        lines.append(f"响应码: 0x{frames.res_code(data):02X}({frames.describe_res(frames.res_code(data))})")
+        lines.append("该命令字无结构化解码, 仅显示原始字节")
 
     if args.json:
         print(json.dumps({"ok": True, **payload}, ensure_ascii=False, indent=2))
@@ -418,33 +418,33 @@ def cmd_plan(args) -> int:
     kind = args.plan_kind
     if kind == "torque":
         frame = frames.encode_torque_control(args.nm, args.duration)
-        meaning = f"力矩控制 {args.nm} N·m，时长 {args.duration} ms"
+        meaning = f"力矩控制 {args.nm} N·m, 时长 {args.duration} ms"
         risk = "电驱进入力控模式并立即输出力矩"
     elif kind == "speed":
         frame = frames.encode_speed_control(args.rpm, args.duration)
-        meaning = f"速度控制 {args.rpm} RPM，时长 {args.duration} ms"
-        risk = "电驱闭环转动，转速可能远超预期"
+        meaning = f"速度控制 {args.rpm} RPM, 时长 {args.duration} ms"
+        risk = "电驱闭环转动, 转速可能远超预期"
     elif kind == "position":
         frame = frames.encode_position_control(args.rad, args.duration)
-        meaning = f"位置控制 {args.rad} rad（多圈），时长 {args.duration} ms"
-        risk = "电驱闭环运动到目标位置，可能大幅转动"
+        meaning = f"位置控制 {args.rad} rad(多圈), 时长 {args.duration} ms"
+        risk = "电驱闭环运动到目标位置, 可能大幅转动"
     elif kind == "start":
         frame = frames.encode_start()
-        meaning, risk = "启动电机", "电驱进入使能状态，即刻可能输出力矩"
+        meaning, risk = "启动电机", "电驱进入使能状态, 即刻可能输出力矩"
     elif kind == "calibrate":
         frame = frames.encode_calibrate(args.cali_type)
-        meaning = f"校准 CaliType={args.cali_type}（0=相序，1=编码器）"
-        risk = "校准过程中电机自行转动，带载时有机械冲击"
+        meaning = f"校准 CaliType={args.cali_type}(0=相序, 1=编码器)"
+        risk = "校准过程中电机自行转动, 带载时有机械冲击"
     elif kind == "upgrade":
         frame = frames.encode_upgrade_mode()
-        meaning, risk = "进入升级模式", "电驱进入刷机态且不回复，需重新上电"
+        meaning, risk = "进入升级模式", "电驱进入刷机态且不回复, 需重新上电"
     else:  # pragma: no cover - argparse 已限制
-        raise ConfigError(f"未知 plan 类型：{kind}")
+        raise ConfigError(f"未知 plan 类型: {kind}")
 
     verdict = "拒绝发送"
     try:
         assert_read_only(frame)
-        verdict = "意外通过（不应发生）"
+        verdict = "意外通过(不应发生)"
     except SafetyViolation:
         pass
 
@@ -463,8 +463,8 @@ def cmd_plan(args) -> int:
     print(f"帧        : {frames.hexdump(frame)}")
     print(f"含义      : {meaning}")
     print(f"风险      : {risk}")
-    print(f"安全层结论: {verdict}（GuardedTransport 在 send 入口即抛出 SafetyViolation）")
-    print("结论      : 本工具不为该帧提供发送通道；此命令仅用于核对字节布局与量纲")
+    print(f"安全层结论: {verdict}(GuardedTransport 在 send 入口即抛出 SafetyViolation)")
+    print("结论      : 本工具不为该帧提供发送通道; 此命令仅用于核对字节布局与量纲")
     return EXIT_OK
 
 
@@ -486,7 +486,7 @@ def cmd_sim(args) -> int:
                              ensure_ascii=False, indent=2))
         else:
             print(f"\n[电驱异常] {exc}")
-            print("已中止：异常态下不发送其它帧（AGENTS §2.1 / §2.3-1）。")
+            print("已中止: 异常态下不发送其它帧(AGENTS §2.1 / §2.3-1).")
         return EXIT_PROTOCOL
     finally:
         client.close()
@@ -501,7 +501,7 @@ def cmd_sim(args) -> int:
     else:
         print_readings(readings, show_frames=args.show_frames, verbose=args.verbose)
         print_summary(readings)
-        print(f"\n模拟器收到 {len(transport.sent)} 帧请求；写入类命令调用 {len(drive.touch_write_commands)} 次（应为 0）。")
+        print(f"\n模拟器收到 {len(transport.sent)} 帧请求; 写入类命令调用 {len(drive.touch_write_commands)} 次(应为 0).")
     return EXIT_OK if all(r.ok for r in readings) else EXIT_PROTOCOL
 
 
@@ -517,7 +517,7 @@ def cmd_read(args) -> int:
                  channel=args.channel, interface=args.interface, file=info_stream)
     print(SAFETY_BANNER, file=info_stream)
     if not args.send:
-        print("本次不会打开适配器、不会发送任何帧。要真正查询，加 --send。", file=info_stream)
+        print("本次不会打开适配器, 不会发送任何帧. 要真正查询, 加 --send.", file=info_stream)
     print(file=info_stream)
 
     try:
@@ -553,22 +553,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     link = argparse.ArgumentParser(add_help=False)
     link.add_argument("--id", dest="drive_id", type=_int_auto, required=True,
-                      help="电驱 CAN ID（必填；本工具不做 ID 扫描）")
+                      help="电驱 CAN ID(必填; 本工具不做 ID 扫描)")
     link.add_argument("--bitrate", type=_bitrate, required=True,
-                      help="总线波特率，支持 1M / 500k / 1000000")
-    link.add_argument("--channel", default="PCAN_USBBUS1", help="适配器通道（默认 PCAN_USBBUS1）")
-    link.add_argument("--interface", default="pcan", help="python-can 后端（默认 pcan）")
+                      help="总线波特率, 支持 1M / 500k / 1000000")
+    link.add_argument("--channel", default="PCAN_USBBUS1", help="适配器通道(默认 PCAN_USBBUS1)")
+    link.add_argument("--interface", default="pcan", help="python-can 后端(默认 pcan)")
     link.add_argument("--host-id", dest="host_id", type=_int_auto, default=None,
-                      help="上位机 CAN ID（配置项 0x13），用于兼容应答报文 ID")
-    link.add_argument("--timeout", type=float, default=0.25, help="单次应答超时秒数（默认 0.25）")
-    link.add_argument("--retries", type=int, default=2, help="重试次数（默认 2）")
-    link.add_argument("--send", action="store_true", help="真正发送只读查询帧（默认 dry-run）")
+                      help="上位机 CAN ID(配置项 0x13), 用于兼容应答报文 ID")
+    link.add_argument("--timeout", type=float, default=0.25, help="单次应答超时秒数(默认 0.25)")
+    link.add_argument("--retries", type=int, default=2, help="重试次数(默认 2)")
+    link.add_argument("--send", action="store_true", help="真正发送只读查询帧(默认 dry-run)")
 
     parser = argparse.ArgumentParser(
         prog="devkit.py",
-        description="SteadyWin GIM4310 只读通信工具（GIM 协议 rev2.2）。控制类命令无发送通道。",
+        description="SteadyWin GIM4310 只读通信工具(GIM 协议 rev2.2). 控制类命令无发送通道.",
         epilog=(
-            "示例：\n"
+            "示例: \n"
             "  python devkit.py ports\n"
             "  python devkit.py version --id 1 --bitrate 1M\n"
             "  python devkit.py snapshot --id 1 --bitrate 1M --send\n"
@@ -583,7 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verbose", action="store_true", help="显示耗时等细节")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("ports", parents=[fmt], help="枚举可用 CAN 后端（不发帧）").set_defaults(func=cmd_ports)
+    sub.add_parser("ports", parents=[fmt], help="枚举可用 CAN 后端(不发帧)").set_defaults(func=cmd_ports)
 
     p_list = sub.add_parser("list", parents=[fmt], help="列出配置项/参数项/指标项/异常码/命令字")
     p_list.add_argument("what", choices=["config", "param", "indicator", "fault", "commands"])
@@ -592,67 +592,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_safety = sub.add_parser("safety", parents=[fmt], help="显示只读白名单与被禁命令")
     p_safety.set_defaults(func=cmd_safety)
 
-    p_version = sub.add_parser("version", parents=[fmt, link], help="获取版本（B1）")
+    p_version = sub.add_parser("version", parents=[fmt, link], help="获取版本(B1)")
     p_version.set_defaults(func=cmd_read)
-    p_fault = sub.add_parser("fault", parents=[fmt, link], help="获取异常（B2）")
+    p_fault = sub.add_parser("fault", parents=[fmt, link], help="获取异常(B2)")
     p_fault.set_defaults(func=cmd_read)
 
-    p_config = sub.add_parser("config", parents=[fmt, link], help="获取配置项（84）")
+    p_config = sub.add_parser("config", parents=[fmt, link], help="获取配置项(84)")
     p_config.add_argument("--type", type=_int_auto, default=0, choices=(0, 1),
-                          help="0=int32（默认），1=float32")
+                          help="0=int32(默认), 1=float32")
     group = p_config.add_mutually_exclusive_group(required=True)
-    group.add_argument("--item", type=_int_auto, help="配置项 ID，如 0x11")
+    group.add_argument("--item", type=_int_auto, help="配置项 ID, 如 0x11")
     group.add_argument("--all", action="store_true", help="读取该 ConfType 下全部配置项")
     p_config.set_defaults(func=cmd_read)
 
-    p_param = sub.add_parser("param", parents=[fmt, link], help="获取参数项（A2）")
+    p_param = sub.add_parser("param", parents=[fmt, link], help="获取参数项(A2)")
     group = p_param.add_mutually_exclusive_group(required=True)
-    group.add_argument("--item", type=_int_auto, help="参数项 ID，如 0x04")
+    group.add_argument("--item", type=_int_auto, help="参数项 ID, 如 0x04")
     group.add_argument("--all", action="store_true", help="读取全部参数项")
     p_param.set_defaults(func=cmd_read)
 
-    p_ind = sub.add_parser("indicator", parents=[fmt, link], help="获取指标项（B4）")
+    p_ind = sub.add_parser("indicator", parents=[fmt, link], help="获取指标项(B4)")
     p_ind.add_argument("--item", type=_item_list, default=None,
-                       help="指标项 ID 列表，如 0x00,0x13,0x14（默认 0x00/0x01/0x02/0x13/0x14）")
+                       help="指标项 ID 列表, 如 0x00,0x13,0x14(默认 0x00/0x01/0x02/0x13/0x14)")
     p_ind.set_defaults(func=cmd_read)
 
     p_snap = sub.add_parser("snapshot", parents=[fmt, link], help="按联机顺序做一次只读体检")
     p_snap.add_argument("--full", action="store_true", help="含全部配置项与参数项")
     p_snap.set_defaults(func=cmd_read)
 
-    p_plan = sub.add_parser("plan", parents=[fmt], help="离线编码控制帧（只打印，不发送）")
+    p_plan = sub.add_parser("plan", parents=[fmt], help="离线编码控制帧(只打印, 不发送)")
     plan_sub = p_plan.add_subparsers(dest="plan_kind", required=True)
-    p_t = plan_sub.add_parser("torque", parents=[fmt], help="编码力矩控制帧（0x93）")
+    p_t = plan_sub.add_parser("torque", parents=[fmt], help="编码力矩控制帧(0x93)")
     p_t.add_argument("--nm", type=float, required=True)
-    p_t.add_argument("--duration", type=int, required=True, help="24 位时长，ms")
+    p_t.add_argument("--duration", type=int, required=True, help="24 位时长, ms")
     p_t.set_defaults(func=cmd_plan)
-    p_s = plan_sub.add_parser("speed", parents=[fmt], help="编码速度控制帧（0x94）")
+    p_s = plan_sub.add_parser("speed", parents=[fmt], help="编码速度控制帧(0x94)")
     p_s.add_argument("--rpm", type=float, required=True)
     p_s.add_argument("--duration", type=int, required=True)
     p_s.set_defaults(func=cmd_plan)
-    p_p = plan_sub.add_parser("position", parents=[fmt], help="编码位置控制帧（0x95）")
+    p_p = plan_sub.add_parser("position", parents=[fmt], help="编码位置控制帧(0x95)")
     p_p.add_argument("--rad", type=float, required=True)
     p_p.add_argument("--duration", type=int, required=True)
     p_p.set_defaults(func=cmd_plan)
-    for name, help_text in (("start", "启动帧（0x91）"), ("upgrade", "升级模式帧（0xC1）")):
+    for name, help_text in (("start", "启动帧(0x91)"), ("upgrade", "升级模式帧(0xC1)")):
         sp = plan_sub.add_parser(name, parents=[fmt], help=help_text)
         sp.set_defaults(func=cmd_plan)
-    p_cali = plan_sub.add_parser("calibrate", parents=[fmt], help="校准帧（0xB5）")
+    p_cali = plan_sub.add_parser("calibrate", parents=[fmt], help="校准帧(0xB5)")
     p_cali.add_argument("--cali-type", dest="cali_type", type=_int_auto, default=0, choices=(0, 1))
     p_cali.set_defaults(func=cmd_plan)
 
     p_decode = sub.add_parser("decode", parents=[fmt], help="离线解码一帧应答/反馈")
     p_decode.add_argument("--hex", type=_hex_bytes, required=True, help="8 字节十六进制帧")
     p_decode.add_argument("--kind", choices=["reply", "feedback"], default="reply")
-    p_decode.add_argument("--cmd", type=_int_auto, default=None, help="命令字（默认取帧首字节）")
-    p_decode.add_argument("--kt", type=float, default=None, help="转矩常数 N·m/A（力矩换算）")
-    p_decode.add_argument("--gear", type=float, default=None, help="减速比（力矩换算）")
+    p_decode.add_argument("--cmd", type=_int_auto, default=None, help="命令字(默认取帧首字节)")
+    p_decode.add_argument("--kt", type=float, default=None, help="转矩常数 N·m/A(力矩换算)")
+    p_decode.add_argument("--gear", type=float, default=None, help="减速比(力矩换算)")
     p_decode.set_defaults(func=cmd_decode)
 
     p_sim = sub.add_parser("sim", parents=[fmt], help="对模拟电驱跑一次只读体检")
-    p_sim.add_argument("--fault", type=_int_auto, default=0, help="模拟异常码，如 0x02")
+    p_sim.add_argument("--fault", type=_int_auto, default=0, help="模拟异常码, 如 0x02")
     p_sim.add_argument("--full", action="store_true", help="含全部配置项与参数项")
-    p_sim.add_argument("--latency", type=float, default=0.0, help="模拟往返时延，秒")
+    p_sim.add_argument("--latency", type=float, default=0.0, help="模拟往返时延, 秒")
     p_sim.set_defaults(func=cmd_sim)
 
     return parser
@@ -681,8 +681,8 @@ def main(argv: list[str] | None = None) -> int:
     except NoReplyError as exc:
         _report(
             "无应答",
-            f"{exc}\n提示：GIM 为严格请求-应答协议，无应答通常意味着 ID/波特率不符或电驱未上电；"
-            "本工具不会改用其它 ID 重试。",
+            f"{exc}\n提示: GIM 为严格请求-应答协议, 无应答通常意味着 ID/波特率不符或电驱未上电;"
+            "本工具不会改用其它 ID 重试.",
             args,
             EXIT_PROTOCOL,
         )

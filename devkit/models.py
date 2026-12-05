@@ -1,8 +1,8 @@
-"""协议数据模型与编号注册表。
+"""协议数据模型与编号注册表.
 
-所有编号、名称、单位、量程常数均取自 `docs/01-GIM接口协议手册-rev2.2.md`：
-表 6（ConfType）、表 7（配置项）、表 8（参数项）、表 9（异常）、表 10（指标项）。
-量化公式只出现在 `frames.py`，本模块仅存放常数与数据类（AGENTS §9）。
+所有编号, 名称, 单位, 量程常数均取自 `docs/01-GIM接口协议手册-rev2.2.md`:
+表 6(ConfType), 表 7(配置项), 表 8(参数项), 表 9(异常), 表 10(指标项).
+量化公式只出现在 `frames.py`, 本模块仅存放常数与数据类(AGENTS §9).
 """
 
 from __future__ import annotations
@@ -10,10 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import pi
 
-# --- 量化常数（[GIM §3.2.7]）------------------------------------------------
-POSITION_SPAN_RAD = 25.0        # 16 位位置的跨度：±12.5 rad
+# --- 量化常数([GIM §3.2.7])------------------------------------------------
+POSITION_SPAN_RAD = 25.0        # 16 位位置的跨度: ±12.5 rad
 POSITION_MIN_RAD = -12.5
-SPEED_SPAN_RAD_S = 130.0        # 12 位速度的跨度：±65（手册标注 rad/s）
+SPEED_SPAN_RAD_S = 130.0        # 12 位速度的跨度: ±65(手册标注 rad/s)
 SPEED_MIN_RAD_S = -65.0
 TORQUE_SCALE_NM_PER_UNIT = 225.0  # 力矩量程系数 A = 225 * Kt * GR
 
@@ -58,14 +58,14 @@ class IndicatorSpec:
 
 @dataclass(frozen=True)
 class ModelParams:
-    """力矩换算所需的机型参数（AGENTS §2.3-4：缺这两项不得解释力矩反馈）。"""
+    """力矩换算所需的机型参数(AGENTS §2.3-4: 缺这两项不得解释力矩反馈)."""
 
     gear_ratio: float
     torque_constant_nm_per_a: float
 
     @property
     def torque_full_scale_nm(self) -> float:
-        """12 位力矩码的量程 A = 225 * Kt * GR（[MIT §1.1]）。"""
+        """12 位力矩码的量程 A = 225 * Kt * GR([MIT §1.1])."""
         return TORQUE_SCALE_NM_PER_UNIT * self.torque_constant_nm_per_a * self.gear_ratio
 
     @property
@@ -75,7 +75,7 @@ class ModelParams:
 
 @dataclass
 class Feedback:
-    """控制帧应答中的 7 字节状态（[GIM §3.2.7]）。"""
+    """控制帧应答中的 7 字节状态([GIM §3.2.7])."""
 
     command: int
     res_code: int
@@ -90,13 +90,13 @@ class Feedback:
 
     @property
     def speed_rpm(self) -> float:
-        """把手册标注的 rad/s 折算成 RPM，仅用于对照（[AGENTS §6-4] 单位存疑）。"""
+        """把手册标注的 rad/s 折算成 RPM, 仅用于对照([AGENTS §6-4] 单位存疑)."""
         return self.speed_rad_s * 60.0 / (2.0 * pi)
 
 
 # --- 表 7 配置项 -------------------------------------------------------------
 CONFIG_SPECS: tuple[ConfigSpec, ...] = (
-    # ConfType = 0x00：32 位有符号整数
+    # ConfType = 0x00: 32 位有符号整数
     ConfigSpec(CONFIG_INT, 0x00, "极对数"),
     ConfigSpec(CONFIG_INT, 0x01, "额定电流", "A"),
     ConfigSpec(CONFIG_INT, 0x02, "最大转速", "RPM"),
@@ -113,23 +113,23 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     ConfigSpec(CONFIG_INT, 0x12, "电驱 CAN ID", note="修改后需按新 ID 重连"),
     ConfigSpec(CONFIG_INT, 0x13, "上位机 CAN ID"),
     ConfigSpec(
-        CONFIG_INT, 0x14, "零点位置（输出轴）", "int",
+        CONFIG_INT, 0x14, "零点位置(输出轴)", "int",
         position_16bit=True,
-        note="16 位；全周映射 pos*2π/65536，与运行反馈的 25 rad 映射不是同一坐标系",
+        note="16 位; 全周映射 pos*2π/65536, 与运行反馈的 25 rad 映射不是同一坐标系",
     ),
     ConfigSpec(
-        CONFIG_INT, 0x15, "断电位置（输出轴）", "int",
+        CONFIG_INT, 0x15, "断电位置(输出轴)", "int",
         position_16bit=True,
-        note="16 位只读；换算同 0x14",
+        note="16 位只读; 换算同 0x14",
     ),
     ConfigSpec(CONFIG_INT, 0x16, "过压门限", "V"),
     ConfigSpec(CONFIG_INT, 0x17, "低压门限", "V"),
-    ConfigSpec(CONFIG_INT, 0x18, "CAN 波特率", "bps", note="数值编码手册未定义，待确认"),
+    ConfigSpec(CONFIG_INT, 0x18, "CAN 波特率", "bps", note="数值编码手册未定义, 待确认"),
     ConfigSpec(CONFIG_INT, 0x19, "弱磁默认 KP"),
     ConfigSpec(CONFIG_INT, 0x1A, "弱磁默认 KI"),
-    ConfigSpec(CONFIG_INT, 0x1C, "CAN 协议", note="0=GIM（默认），1=MIT"),
+    ConfigSpec(CONFIG_INT, 0x1C, "CAN 协议", note="0=GIM(默认), 1=MIT"),
     ConfigSpec(CONFIG_INT, 0x20, "过温告警阈值", "℃"),
-    # ConfType = 0x01：32 位浮点
+    # ConfType = 0x01: 32 位浮点
     ConfigSpec(CONFIG_FLOAT, 0x00, "相间电阻", "Ω"),
     ConfigSpec(CONFIG_FLOAT, 0x01, "相间电感", "H"),
     ConfigSpec(CONFIG_FLOAT, 0x02, "反电动势常数", "Vrms/kRPM"),
@@ -140,7 +140,7 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
 
 CONFIG_INDEX: dict[tuple[int, int], ConfigSpec] = {(s.conf_type, s.conf_id): s for s in CONFIG_SPECS}
 
-# 开机自检/安全相关的最小配置集合（AGENTS §7 第 5、6 步）
+# 开机自检/安全相关的最小配置集合(AGENTS §7 第 5, 6 步)
 SAFETY_CONFIG_IDS: tuple[int, ...] = (0x16, 0x17, 0x20, 0x01, 0x02)
 MODEL_CONFIG_IDS: tuple[int, ...] = (0x11, 0x00)
 
@@ -183,14 +183,14 @@ INDICATOR_SPECS: tuple[IndicatorSpec, ...] = (
     IndicatorSpec(0x13, "输出轴机械角", "rad"),
     IndicatorSpec(
         0x14, "输出轴转速", "RPM",
-        note="float32，量程不受 12 位反馈限制，高速闭环应优先用它",
+        note="float32, 量程不受 12 位反馈限制, 高速闭环应优先用它",
     ),
     IndicatorSpec(0x15, "输出功率", "W"),
 )
 
 INDICATOR_INDEX: dict[int, IndicatorSpec] = {i.ind_id: i for i in INDICATOR_SPECS}
 
-# 默认快照读取的指标（AGENTS §7 第 7 步）
+# 默认快照读取的指标(AGENTS §7 第 7 步)
 DEFAULT_INDICATOR_IDS: tuple[int, ...] = (0x00, 0x01, 0x02, 0x13, 0x14)
 
 # --- 表 9 异常码 -------------------------------------------------------------
@@ -206,12 +206,12 @@ FAULT_BITS: tuple[tuple[int, str], ...] = (
 
 
 def config_position_to_rad(position_int: int) -> float:
-    """配置项零点/断电位置的 16 位值 → rad（[GIM §3.2.3]，全周映射）。"""
+    """配置项零点/断电位置的 16 位值 → rad([GIM §3.2.3], 全周映射)."""
     return (int(position_int) & 0xFFFF) * 2.0 * pi / 65536.0
 
 
 def describe_fault(fault_no: int) -> str:
-    """异常码 → 人类可读文本（按位或组合）。"""
+    """异常码 → 人类可读文本(按位或组合)."""
     fault_no = int(fault_no) & 0xFF
     if fault_no == 0:
         return "无异常"

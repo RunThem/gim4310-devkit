@@ -1,6 +1,6 @@
-"""devkit 自检：帧布局、安全闸门、模拟器闭环、CLI 冒烟。
+"""devkit 自检: 帧布局, 安全闸门, 模拟器闭环, CLI 冒烟.
 
-全部离线运行，不打开 CAN 适配器、不发送任何真实帧。
+全部离线运行, 不打开 CAN 适配器, 不发送任何真实帧.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from devkit.transport import CanFrame, CanTransport, GuardedTransport, Transport
 
 
 class RecordingTransport(Transport):
-    """记录发送内容的假传输层，不产生应答。"""
+    """记录发送内容的假传输层, 不产生应答."""
 
     def __init__(self) -> None:
         self.sent: list[CanFrame] = []
@@ -40,7 +40,7 @@ class RecordingTransport(Transport):
 
 class FrameLayoutTest(unittest.TestCase):
     def test_read_only_frames_match_agents_table(self):
-        """AGENTS §2.1 的五条白名单帧必须逐字节一致。"""
+        """AGENTS §2.1 的五条白名单帧必须逐字节一致."""
         cases = {
             frames.encode_get_version(): "B1 00 00 00 00 00 00 00",
             frames.encode_get_fault(): "B2 00 00 00 00 00 00 00",

@@ -1,11 +1,11 @@
-"""GIM 协议帧编解码（[GIM §3.2]，表 4/5，§3.2.7）。
+"""GIM 协议帧编解码([GIM §3.2], 表 4/5, §3.2.7).
 
-本模块是**纯函数层**：负责把数值变成 8 字节帧、把应答帧变回数值。
-它不知道总线的存在，也不判断该不该发——是否允许发送由 `safety.py` /
-`transport.GuardedTransport` 决定。
+本模块是**纯函数层**: 负责把数值变成 8 字节帧, 把应答帧变回数值.
+它不知道总线的存在, 也不判断该不该发--是否允许发送由 `safety.py` /
+`transport.GuardedTransport` 决定.
 
-字节序：LSB（DATA0 为最低字节）[GIM 表 2]。
-帧长：DLC = 8，标准数据帧 [GIM 表 1]。
+字节序: LSB(DATA0 为最低字节)[GIM 表 2].
+帧长: DLC = 8, 标准数据帧 [GIM 表 1].
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ MAX_CAN_ID = 0x7FF  # 标准帧 11 位
 MAX_DURATION_MS = 0xFFFFFF  # 24 位
 
 
-# --- 命令字（表 4；0xB5 仅见于 §3.2.18）-------------------------------------
+# --- 命令字(表 4; 0xB5 仅见于 §3.2.18)-------------------------------------
 CMD_RESET_CONFIG = 0x81
 CMD_REFRESH_CONFIG = 0x82
 CMD_WRITE_CONFIG = 0x83
@@ -50,7 +50,7 @@ CMD_INDICATOR = 0xB4
 CMD_CALIBRATE = 0xB5
 CMD_UPGRADE = 0xC1
 
-# 纯查询命令（AGENTS §2.1 白名单）
+# 纯查询命令(AGENTS §2.1 白名单)
 READ_ONLY_COMMANDS: dict[int, str] = {
     CMD_VERSION: "获取版本",
     CMD_FAULT: "获取异常",
@@ -59,7 +59,7 @@ READ_ONLY_COMMANDS: dict[int, str] = {
     CMD_INDICATOR: "获取指标项",
 }
 
-# 应答中 RES 字节的位置——各命令不同，取错位置会把载荷当响应码
+# 应答中 RES 字节的位置--各命令不同, 取错位置会把载荷当响应码
 RES_INDEX: dict[int, int] = {
     CMD_RESET_CONFIG: 1,
     CMD_REFRESH_CONFIG: 1,
@@ -81,7 +81,7 @@ RES_INDEX: dict[int, int] = {
     CMD_UPGRADE: 1,
 }
 
-# [GIM §3.2.18] 电驱应答首字节印为 0xB4，与获取指标项冲突，两值都容忍
+# [GIM §3.2.18] 电驱应答首字节印为 0xB4, 与获取指标项冲突, 两值都容忍
 RESPONSE_ALIASES: dict[int, tuple[int, ...]] = {
     CMD_CALIBRATE: (CMD_CALIBRATE, CMD_INDICATOR),
 }
@@ -89,13 +89,13 @@ RESPONSE_ALIASES: dict[int, tuple[int, ...]] = {
 RESPONSE_CODES: dict[int, str] = {
     0x00: "成功",
     0x01: "失败",
-    0x02: "失败：未知命令",
-    0x03: "失败：未知 ID",
-    0x04: "失败：只读寄存器",
-    0x05: "失败：未知寄存器",
-    0x06: "失败：字符串格式",
-    0x07: "失败：数据类型错误",
-    0x0B: "失败：只写寄存器",
+    0x02: "失败: 未知命令",
+    0x03: "失败: 未知 ID",
+    0x04: "失败: 只读寄存器",
+    0x05: "失败: 未知寄存器",
+    0x06: "失败: 字符串格式",
+    0x07: "失败: 数据类型错误",
+    0x0B: "失败: 只写寄存器",
 }
 
 
@@ -104,20 +104,20 @@ def describe_res(code: int) -> str:
 
 
 def response_commands(cmd: int) -> tuple[int, ...]:
-    """某请求命令可接受的应答首字节集合。"""
+    """某请求命令可接受的应答首字节集合."""
     return RESPONSE_ALIASES.get(int(cmd), (int(cmd),))
 
 
 # --- 帧构造工具 --------------------------------------------------------------
 def make_frame(*values: int) -> bytes:
-    """按 BYTE0..BYTE7 构造 8 字节帧，逐字节做范围检查。"""
+    """按 BYTE0..BYTE7 构造 8 字节帧, 逐字节做范围检查."""
     if len(values) != FRAME_LEN:
-        raise ConfigError(f"帧必须为 {FRAME_LEN} 字节，实际 {len(values)} 字节")
+        raise ConfigError(f"帧必须为 {FRAME_LEN} 字节, 实际 {len(values)} 字节")
     out = bytearray(FRAME_LEN)
     for index, value in enumerate(values):
         v = int(value)
         if not 0 <= v <= 0xFF:
-            raise ConfigError(f"BYTE{index} 越界：0x{v:X}")
+            raise ConfigError(f"BYTE{index} 越界: 0x{v:X}")
         out[index] = v
     return bytes(out)
 
@@ -125,19 +125,19 @@ def make_frame(*values: int) -> bytes:
 def check_frame(frame: bytes) -> bytes:
     data = bytes(frame)
     if len(data) != FRAME_LEN:
-        raise ProtocolError(f"帧长必须为 {FRAME_LEN} 字节，实际 {len(data)} 字节")
+        raise ProtocolError(f"帧长必须为 {FRAME_LEN} 字节, 实际 {len(data)} 字节")
     return data
 
 
 def check_can_id(can_id: int) -> int:
     can_id = int(can_id)
     if not 0 <= can_id <= MAX_CAN_ID:
-        raise ConfigError(f"CAN ID 越界：0x{can_id:X}（标准帧 11 位，上限 0x7FF）")
+        raise ConfigError(f"CAN ID 越界: 0x{can_id:X}(标准帧 11 位, 上限 0x7FF)")
     return can_id
 
 
 def hexdump(data: bytes | None) -> str:
-    """`B1 00 00 00 00 00 00 00` 形式，便于日志比对。"""
+    """`B1 00 00 00 00 00 00 00` 形式, 便于日志比对."""
     if not data:
         return ""
     return " ".join(f"{byte:02X}" for byte in bytes(data))
@@ -158,48 +158,48 @@ def _duration_bytes(duration_ms: int) -> tuple[int, int, int]:
     return duration_ms & 0xFF, (duration_ms >> 8) & 0xFF, (duration_ms >> 16) & 0xFF
 
 
-# --- 只读请求帧（白名单内，全部可在无写副作用的前提下发送）--------------------
+# --- 只读请求帧(白名单内, 全部可在无写副作用的前提下发送)--------------------
 def encode_get_version() -> bytes:
-    """`B1 00 00 00 00 00 00 00` [GIM §3.2.14]。"""
+    """`B1 00 00 00 00 00 00 00` [GIM §3.2.14]."""
     return make_frame(CMD_VERSION, 0, 0, 0, 0, 0, 0, 0)
 
 
 def encode_get_fault() -> bytes:
-    """`B2 00 00 00 00 00 00 00` [GIM §3.2.15]。"""
+    """`B2 00 00 00 00 00 00 00` [GIM §3.2.15]."""
     return make_frame(CMD_FAULT, 0, 0, 0, 0, 0, 0, 0)
 
 
 def encode_read_config(conf_type: int, conf_id: int) -> bytes:
-    """`84 <ConfType> <ConfID> 00 00 00 00 00` [GIM §3.2.4]。"""
+    """`84 <ConfType> <ConfID> 00 00 00 00 00` [GIM §3.2.4]."""
     if conf_type not in (0x00, 0x01):
-        raise ConfigError(f"ConfType 只能为 0x00/0x01，实际 0x{conf_type:02X}")
+        raise ConfigError(f"ConfType 只能为 0x00/0x01, 实际 0x{conf_type:02X}")
     return make_frame(CMD_READ_CONFIG, conf_type, conf_id, 0, 0, 0, 0, 0)
 
 
 def encode_read_param(para_id: int) -> bytes:
-    """`A2 <ParaID> 00 00 00 00 00 00` [GIM §3.2.13]。"""
+    """`A2 <ParaID> 00 00 00 00 00 00` [GIM §3.2.13]."""
     return make_frame(CMD_READ_PARAM, para_id, 0, 0, 0, 0, 0, 0)
 
 
 def encode_read_indicator(ind_id: int) -> bytes:
-    """`B4 <IndID> 00 00 00 00 00 00` [GIM §3.2.17]。"""
+    """`B4 <IndID> 00 00 00 00 00 00` [GIM §3.2.17]."""
     return make_frame(CMD_INDICATOR, ind_id, 0, 0, 0, 0, 0, 0)
 
 
-# --- 写入/控制帧编码（仅离线使用，devkit 不提供发送通道）-----------------------
+# --- 写入/控制帧编码(仅离线使用, devkit 不提供发送通道)-----------------------
 def encode_write_config(conf_type: int, conf_id: int, value: int | float) -> bytes:
-    """离线编码：修改配置项 [GIM §3.2.3]。红色命令，本工具永不发送。"""
+    """离线编码: 修改配置项 [GIM §3.2.3]. 红色命令, 本工具永不发送."""
     if conf_type == CONFIG_FLOAT:
         payload = _f32_le(float(value))
     elif conf_type == 0x00:
         payload = struct.pack("<i", int(value))
     else:
-        raise ConfigError(f"ConfType 只能为 0x00/0x01，实际 0x{conf_type:02X}")
+        raise ConfigError(f"ConfType 只能为 0x00/0x01, 实际 0x{conf_type:02X}")
     return make_frame(CMD_WRITE_CONFIG, conf_type, conf_id, 0, *payload)
 
 
 def encode_write_param(para_id: int, value: int) -> bytes:
-    """离线编码：修改参数项，32 位无符号整数 [GIM §3.2.12]。红色命令。"""
+    """离线编码: 修改参数项, 32 位无符号整数 [GIM §3.2.12]. 红色命令."""
     value = int(value)
     if not 0 <= value <= 0xFFFFFFFF:
         raise ConfigError("参数值必须是 32 位无符号整数")
@@ -207,71 +207,71 @@ def encode_write_param(para_id: int, value: int) -> bytes:
 
 
 def encode_start() -> bytes:
-    """离线编码：启动电机 [GIM §3.2.5]。红色命令。"""
+    """离线编码: 启动电机 [GIM §3.2.5]. 红色命令."""
     return make_frame(CMD_START, 0, 0, 0, 0, 0, 0, 0)
 
 
 def encode_stop() -> bytes:
-    """离线编码：停止电机 [GIM §3.2.6]。红色命令。"""
+    """离线编码: 停止电机 [GIM §3.2.6]. 红色命令."""
     return make_frame(CMD_STOP, 0, 0, 0, 0, 0, 0, 0)
 
 
 def encode_abort() -> bytes:
-    """离线编码：中止控制 [GIM §3.2.11]。红色命令。"""
+    """离线编码: 中止控制 [GIM §3.2.11]. 红色命令."""
     return make_frame(CMD_ABORT, 0, 0, 0, 0, 0, 0, 0)
 
 
 def encode_torque_control(torque_nm: float, duration_ms: int) -> bytes:
-    """离线编码：力矩控制，float32 N·m + 24 位时长 ms [GIM §3.2.7]。红色命令。"""
+    """离线编码: 力矩控制, float32 N·m + 24 位时长 ms [GIM §3.2.7]. 红色命令."""
     return make_frame(CMD_TORQUE, *_f32_le(torque_nm), *_duration_bytes(duration_ms))
 
 
 def encode_speed_control(speed_rpm: float, duration_ms: int) -> bytes:
-    """离线编码：速度控制，float32 RPM + 24 位时长 ms [GIM §3.2.8]。红色命令。"""
+    """离线编码: 速度控制, float32 RPM + 24 位时长 ms [GIM §3.2.8]. 红色命令."""
     return make_frame(CMD_SPEED, *_f32_le(speed_rpm), *_duration_bytes(duration_ms))
 
 
 def encode_position_control(pos_rad: float, duration_ms: int) -> bytes:
-    """离线编码：位置控制，float32 rad（多圈）+ 24 位时长 ms [GIM §3.2.9]。红色命令。"""
+    """离线编码: 位置控制, float32 rad(多圈)+ 24 位时长 ms [GIM §3.2.9]. 红色命令."""
     return make_frame(CMD_POSITION, *_f32_le(pos_rad), *_duration_bytes(duration_ms))
 
 
 def encode_calibrate(cali_type: int) -> bytes:
-    """离线编码：校准，0=相序 / 1=编码器 [GIM §3.2.18]。红色命令（电机会自行转动）。"""
+    """离线编码: 校准, 0=相序 / 1=编码器 [GIM §3.2.18]. 红色命令(电机会自行转动)."""
     return make_frame(CMD_CALIBRATE, cali_type, 0, 0, 0, 0, 0, 0)
 
 
 def encode_upgrade_mode() -> bytes:
-    """离线编码：进入升级模式，电驱不回复 [GIM §3.2.19]。红色命令。"""
+    """离线编码: 进入升级模式, 电驱不回复 [GIM §3.2.19]. 红色命令."""
     return make_frame(CMD_UPGRADE, 0, 0, 0, 0, 0, 0, 0)
 
 
 # --- 应答解码 ----------------------------------------------------------------
 def res_code(frame: bytes) -> int:
-    """取应答帧中的 RES 字节（位置随命令而异）。"""
+    """取应答帧中的 RES 字节(位置随命令而异)."""
     data = check_frame(frame)
     index = RES_INDEX.get(data[0], 1)
     return data[index]
 
 
 def decode_version_reply(frame: bytes) -> int:
-    """BYTE4..BYTE7 为 32 位无符号版本号 [GIM §3.2.14]。"""
+    """BYTE4..BYTE7 为 32 位无符号版本号 [GIM §3.2.14]."""
     data = check_frame(frame)
     if data[0] != CMD_VERSION:
-        raise ProtocolError(f"期望 0xB1 应答，实际首字节 0x{data[0]:02X}")
+        raise ProtocolError(f"期望 0xB1 应答, 实际首字节 0x{data[0]:02X}")
     return struct.unpack("<I", data[4:8])[0]
 
 
 def decode_fault_reply(frame: bytes) -> int:
-    """BYTE2 为 FaultNo [GIM §3.2.15]。"""
+    """BYTE2 为 FaultNo [GIM §3.2.15]."""
     data = check_frame(frame)
     if data[0] != CMD_FAULT:
-        raise ProtocolError(f"期望 0xB2 应答，实际首字节 0x{data[0]:02X}")
+        raise ProtocolError(f"期望 0xB2 应答, 实际首字节 0x{data[0]:02X}")
     return data[2]
 
 
 def decode_config_value(frame: bytes, conf_type: int) -> int | float:
-    """取配置项值：ConfType=0x00 → int32，0x01 → float32 [GIM §3.2.3/3.2.4]。"""
+    """取配置项值: ConfType=0x00 → int32, 0x01 → float32 [GIM §3.2.3/3.2.4]."""
     data = check_frame(frame)
     payload = data[4:8]
     if conf_type == CONFIG_FLOAT:
@@ -280,31 +280,31 @@ def decode_config_value(frame: bytes, conf_type: int) -> int | float:
 
 
 def decode_param_value(frame: bytes) -> int:
-    """参数项为 32 位无符号整数 [GIM §3.2.12]。"""
+    """参数项为 32 位无符号整数 [GIM §3.2.12]."""
     return struct.unpack("<I", check_frame(frame)[4:8])[0]
 
 
 def decode_indicator_value(frame: bytes) -> float:
-    """指标项为 IEEE 单精度浮点 [GIM §3.2.17]。"""
+    """指标项为 IEEE 单精度浮点 [GIM §3.2.17]."""
     return struct.unpack("<f", check_frame(frame)[4:8])[0]
 
 
 def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
-    """解包 0x93/0x94/0x95 应答：RES, Temp, Pos0, Pos1, ST0, ST1, ST2。
+    """解包 0x93/0x94/0x95 应答: RES, Temp, Pos0, Pos1, ST0, ST1, ST2.
 
-    位域拼装见 [GIM §3.2.7] 与 AGENTS §4.4：
+    位域拼装见 [GIM §3.2.7] 与 AGENTS §4.4:
         pos_int    = Pos0 << 8 | Pos1
         speed_int  = ST0 << 4 | ST1[7:4]
         torque_int = ST1[3:0] << 8 | ST2
     """
     data = check_frame(frame)
     if data[0] not in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):
-        raise ProtocolError(f"0x{data[0]:02X} 不是控制帧应答，无法按反馈解包")
+        raise ProtocolError(f"0x{data[0]:02X} 不是控制帧应答, 无法按反馈解包")
 
     res = data[1]
     temp_c = data[2]
-    # 高低字节顺序存疑：[GIM 表 2] 称整帧字节序为 LSB，但 §3.2.7 未明确 Pos0~Pos1 的
-    # 高低位归属。本实现遵循 AGENTS §4.4 的约定（BYTE3 为高字节），**待实机核对一次**。
+    # 高低字节顺序存疑: [GIM 表 2] 称整帧字节序为 LSB, 但 §3.2.7 未明确 Pos0~Pos1 的
+    # 高低位归属. 本实现遵循 AGENTS §4.4 的约定(BYTE3 为高字节),**待实机核对一次**.
     pos_int = (data[3] << 8) | data[4]
     st0, st1, st2 = data[5], data[6], data[7]
     speed_int = (st0 << 4) | (st1 >> 4)
@@ -316,11 +316,11 @@ def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
     torque_nm: float | None = None
     note = ""
     if model is None:
-        note = "未提供减速比/转矩常数，力矩码值不换算为 N·m（AGENTS §2.3-4）"
+        note = "未提供减速比/转矩常数, 力矩码值不换算为 N·m(AGENTS §2.3-4)"
     else:
         full_scale = TORQUE_SCALE_NM_PER_UNIT * model.torque_constant_nm_per_a * model.gear_ratio
         torque_nm = torque_int * (2.0 * full_scale) / 4095.0 - full_scale
-        note = f"力矩量程 A = 225×Kt×GR = {full_scale:.3f} N·m，LSB = {2 * full_scale / 4095:.4f} N·m"
+        note = f"力矩量程 A = 225×Kt×GR = {full_scale:.3f} N·m, LSB = {2 * full_scale / 4095:.4f} N·m"
 
     return Feedback(
         command=data[0],

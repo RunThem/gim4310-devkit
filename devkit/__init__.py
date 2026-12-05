@@ -1,6 +1,6 @@
-"""SteadyWin GIM4310 只读通信工具包。
+"""SteadyWin GIM4310 只读通信工具包.
 
-对外 API 极简：
+对外 API 极简:
 
     from devkit import GimClient, frames
     from devkit.transport import CanTransport
@@ -9,10 +9,10 @@
         with GimClient(link, drive_id=1, dry_run=False) as motor:
             print(motor.read_version().value)
 
-安全边界（无法通过参数绕过）：
-- 只允许 B1/B2/84/A2/B4 五类纯查询帧上总线（`safety.GuardedTransport`）；
-- 没有力矩/速度/位置/启动/停止方法；
-- 控制帧的编码函数在 `frames.py`，仅供离线核对，无发送通道。
+安全边界(无法通过参数绕过):
+- 只允许 B1/B2/84/A2/B4 五类纯查询帧上总线(`safety.GuardedTransport`);
+- 没有力矩/速度/位置/启动/停止方法;
+- 控制帧的编码函数在 `frames.py`, 仅供离线核对, 无发送通道.
 """
 
 from __future__ import annotations

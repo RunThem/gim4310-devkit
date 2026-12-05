@@ -1,4 +1,4 @@
-"""允许 `python -m devkit` 直接运行。"""
+"""允许 `python -m devkit` 直接运行."""
 
 from __future__ import annotations
 

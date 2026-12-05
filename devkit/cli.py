@@ -1210,9 +1210,9 @@ def build_parser() -> argparse.ArgumentParser:
 
         section(
             "连接",
-            (("--id",), {"dest": "drive_id", "type": _int_auto}, "电驱 CAN ID(默认 0x201; ID 未知时用 discover)"),
+            (("--id",), {"dest": "drive_id", "type": _int_auto}, "电驱 CAN ID(出厂默认 1; ID 未知时用 discover)"),
             (("--host-id",), {"dest": "host_id", "type": _int_auto}, "应答仲裁 ID; 默认从配置项 0x13 自动读取"),
-            (("--bitrate",), {"type": _bitrate}, "波特率 1M / 500k / 1000000(默认 1M)"),
+            (("--bitrate",), {"type": _bitrate}, "波特率 500k / 1M / 500000(默认 500k)"),
             (("--channel",), {}, "适配器通道(默认 PCAN_USBBUS1)"),
             (("--interface",), {}, "python-can 后端(默认 pcan)"),
             (("--timeout",), {"type": float}, "单次应答超时秒数(默认 0.25)"),
@@ -1249,7 +1249,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="SteadyWin GIM4310 电驱通信与控制工具(GIM 协议 rev2.2). 只读默认发送; 运动需 --run; 写入需 --yes; 破坏性需 --yes --confirm <口令>.",
         epilog=(
             "示例: \n"
-            "  python devkit.py status                        # 只读体检(默认 0x201 / 1M / PCAN_USBBUS1)\n"
+            "  python devkit.py status                        # 只读体检(出厂默认 ID 1 / 500k / PCAN_USBBUS1)\n"
             "  python devkit.py monitor --hz 10               # 实时看转速/角度/温度, Ctrl-C 结束\n"
             "  python devkit.py config get gear               # 别名读配置项(0x11 减速比)\n"
             "  python devkit.py spin --rpm 30 --seconds 2 --run\n"

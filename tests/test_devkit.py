@@ -758,7 +758,7 @@ class CliSmokeTest(unittest.TestCase):
     def test_defaults_need_no_arguments(self):
         code, out, _ = self._run(["version", "--dry-run"])
         self.assertEqual(code, 0)
-        self.assertIn("ID=0x201", out)
+        self.assertIn("ID=0x001", out)
         self.assertIn("B1 00 00 00 00 00 00 00", out)
         self.assertIn("dry-run 未发送", out)
 

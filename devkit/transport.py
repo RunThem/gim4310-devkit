@@ -107,7 +107,7 @@ class CanTransport(Transport):
     def __init__(
         self,
         channel: str = "PCAN_USBBUS1",
-        bitrate: int = 1_000_000,
+        bitrate: int = 500_000,  # 与出厂默认一致; CLI 会显式传入
         interface: str = "pcan",
     ) -> None:
         self.channel = channel

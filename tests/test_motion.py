@@ -27,6 +27,8 @@ from devkit.simulator import MockGimDrive, SimulatedTransport
 
 def make_runner(drive: MockGimDrive | None = None, **runner_kwargs) -> tuple[MockGimDrive, MotionRunner, GimClient]:
     drive = drive or MockGimDrive(drive_id=0x201, host_id=0x202)
+    # 模拟电驱的 0x13 必须与应答仲裁 ID 一致, 客户端才能按读回值过滤应答
+    drive.configs[(0x00, 0x13)] = drive.reply_id
     client = GimClient(
         SimulatedTransport(drive), 0x201, permission=Risk.MOTION, dry_run=False, timeout_s=0.05
     )
@@ -284,6 +286,7 @@ class AlwaysStopTest(unittest.TestCase):
                 return super().handle(data)
 
         drive = DeafStopDrive(drive_id=0x201, host_id=0x202)
+        drive.configs[(0x00, 0x13)] = drive.reply_id
         client = GimClient(
             SimulatedTransport(drive), 0x201, permission=Risk.MOTION, dry_run=False, timeout_s=0.01, retries=0
         )

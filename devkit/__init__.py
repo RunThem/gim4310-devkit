@@ -5,8 +5,8 @@
     from devkit import GimClient, Risk, frames
     from devkit.transport import CanTransport
 
-    with CanTransport("PCAN_USBBUS1", 1_000_000, "pcan") as link:
-        with GimClient(link, 0x201, dry_run=False, permission=Risk.MOTION) as motor:
+    with CanTransport("PCAN_USBBUS1", 500_000, "pcan") as link:
+        with GimClient(link, 1, dry_run=False, permission=Risk.MOTION) as motor:
             motor.connect()          # 协议闸门: 确认 GIM 模式, 自动读应答 ID
             motor.ensure_no_fault()  # 先读异常
             motor.start()

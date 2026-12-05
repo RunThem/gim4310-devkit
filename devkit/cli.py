@@ -554,7 +554,7 @@ def cmd_read(args) -> int:
 
 
 def cmd_discover(args) -> int:
-    """按 AGENTS §6-7 的鸡生蛋问题做实机定位: 只发 3 个零力矩探针帧."""
+    """按 AGENTS §6-7 的鸡生蛋问题做实机定位: 只发零力矩探针帧(PROBES)."""
     try:
         scan_ids = parse_id_range(args.id_range)
     except ValueError as exc:
@@ -566,7 +566,7 @@ def cmd_discover(args) -> int:
                  interface=args.interface, file=info_stream)
     print(SAFETY_BANNER, file=info_stream)
     print(
-        "设备发现: 仅发送本文件定义的 3 个探针帧, 它们在 MIT 解析下力矩为 0; "
+        f"设备发现: 仅发送 {len(PROBES)} 个探针帧, 它们在 MIT 解析下力矩为 0; "
         "不含控制, 写入, 标定, 升级命令.",
         file=info_stream,
     )
@@ -640,9 +640,9 @@ def cmd_discover(args) -> int:
             file=info_stream,
         )
         print(
-            "判读: 若 AGENTS §10 记录的 ACK 仍成立, 说明电驱在线但拒绝这些探针; "
-            "可能固件严格校验保留字节, 或处于升级模式. 下一步查 docs/05 §5 的分支表, "
-            "不要直接换更大 ID 段重扫.",
+            "判读: 无应答说明电驱未上电, 不在所扫 ID 段内, 拒绝这些探针(固件严格校验保留字节), "
+            "或处于升级模式. 确认 --range 已覆盖 1-127 与 128-1023 两段; "
+            "下一步查 docs/05 §6 的分支表.",
             file=info_stream,
         )
         return EXIT_PROTOCOL
@@ -690,13 +690,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     link = argparse.ArgumentParser(add_help=False)
     link.add_argument("--id", dest="drive_id", type=_int_auto, required=True,
-                      help="电驱 CAN ID(必填; 本工具不做 ID 扫描)")
+                      help="电驱 CAN ID(必填; 本机实测 0x201. ID 未知时用 discover 子命令)")
     link.add_argument("--bitrate", type=_bitrate, required=True,
                       help="总线波特率, 支持 1M / 500k / 1000000")
     link.add_argument("--channel", default="PCAN_USBBUS1", help="适配器通道(默认 PCAN_USBBUS1)")
     link.add_argument("--interface", default="pcan", help="python-can 后端(默认 pcan)")
     link.add_argument("--host-id", dest="host_id", type=_int_auto, default=None,
-                      help="上位机 CAN ID(配置项 0x13), 用于兼容应答报文 ID")
+                      help="上位机 CAN ID(配置项 0x13), 电驱用它作应答仲裁 ID; 本机实测 0x202, 须与 --id 同给")
     link.add_argument("--timeout", type=float, default=0.25, help="单次应答超时秒数(默认 0.25)")
     link.add_argument("--retries", type=int, default=2, help="重试次数(默认 2)")
     link.add_argument("--send", action="store_true", help="真正发送只读查询帧(默认 dry-run)")
@@ -707,8 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "示例: \n"
             "  python devkit.py ports\n"
-            "  python devkit.py version --id 1 --bitrate 1M\n"
-            "  python devkit.py snapshot --id 1 --bitrate 1M --send\n"
+            "  python devkit.py version --id 0x201 --host-id 0x202 --bitrate 1M\n"
+            "  python devkit.py snapshot --id 0x201 --host-id 0x202 --bitrate 1M --send\n"
             "  python devkit.py sim --full\n"
             "  python devkit.py plan torque --nm 0.1 --duration 200\n"
             "  python devkit.py decode --hex \"93 00 28 80 00 80 00 80\"\n"
@@ -734,8 +734,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="按 ID 段发零力矩探针帧, 定位电驱 CAN ID(设备发现)",
     )
     p_disc.add_argument("--range", dest="id_range", default="1-127,128-1023",
-                        help="ID 段, 如 1-100 / 0x01-0x64 / 1,3,5. 默认两段: 1-127 加 128-1023, "
-                             "因本机电驱实测 ID=0x201, 不在手册所述 0~127 内(见 docs/05 §5)")
+                        help="ID 段, 如 1-100 / 0x01-0x64 / 1,3,5. 默认两段: 1-127 加 128-1023. "
+                             "本机电驱实测 ID=0x201, 位于 128~1023 段(见 docs/05 §5)")
     p_disc.add_argument("--bitrate", type=_bitrate, required=True,
                         help="总线波特率, 支持 1M / 500k / 1000000")
     p_disc.add_argument("--channel", default="PCAN_USBBUS1", help="适配器通道(默认 PCAN_USBBUS1)")

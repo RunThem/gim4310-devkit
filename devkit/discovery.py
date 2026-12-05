@@ -1,14 +1,12 @@
-"""电驱 CAN ID 定位: 没有厂商上位机时的设备发现.
+"""电驱 CAN ID 定位: 更换电驱后 ID 未知时的设备发现.
 
-问题(AGENTS §6-7): GIM 严格请求-应答, 电驱不广播, 应答报文 ID 也未定义. 不知道
-ID 就连第一帧都发不出去, 形成鸡生蛋. 被动监听永久无效(§1 实测 0 帧).
+问题(AGENTS §6-7): GIM 严格请求-应答, 电驱不广播, 手册未给出厂 ID 与取值范围(本机实测
+`0x201`, 位于 128~1023 段). 不知道 ID 就连第一帧都发不出去,
+形成鸡生蛋. 被动监听永久无效(§1 实测 0 帧).
 
-已知(AGENTS §10): 1 Mbps 下连发 20 帧, `CAN_GetStatus = 0x0` 且总线 ACTIVE,
-说明**链路层有 ACK**--电驱在线且波特率正确, 无应答只可能指向 ID 或协议模式.
-
-约束: 不能驱动电机. 而 AGENTS §8 Q3 未确认 `0x1C` 是 GIM 还是 MIT, 标准只读帧
-尾部全 0, 在 MIT 解析下等于 `t = -A`(满负力矩, docs/03 §4). 所以**不能用 B1/B2
-扫描**--见 `safety.DISCOVERY_PROBES` 里对探针帧的推导.
+约束: 不能驱动电机. 协议模式(`0x1C`)在命中前未知, 标准只读帧尾部全 0, 在 MIT
+解析下等于 `t = -A`(满负力矩, docs/03 §4). 所以**不能用 B1/B2 扫描**--见
+`safety.DISCOVERY_PROBES` 里对探针帧的推导.
 
 本模块只做两件事: 按给定 ID 段发探针帧, 收应答并判读; **不含任何控制/写入路径**.
 """
@@ -28,7 +26,7 @@ TORQUE_NEUTRAL_INT = 0x800
 #: 标准帧 11 位 ID 上限
 MAX_CAN_ID = 0x7FF
 
-#: 单轮连续发送失败达到该次数即中止: 说明总线无 ACK 或适配器掉线
+#: 单轮连续发送失败达到该次数即中止: 说明适配器掉线或驱动报错
 MAX_CONSECUTIVE_SEND_ERRORS = 3
 
 
@@ -236,7 +234,7 @@ def scan(
     单帧的错失概率叠成整段扫描的时长, 也会让日志难以对账.
 
     发送抛 `TransportError` 时累计计数, 连续 `MAX_CONSECUTIVE_SEND_ERRORS` 次即中止
-    (典型原因: 总线无 ACK / 适配器拔出 / 波特率不符导致帧根本不上线).
+    (典型原因: 适配器拔出, 或发送失败).
     """
     result = ScanResult(scan_ids=list(scan_ids))
     started = time.monotonic()
@@ -254,7 +252,7 @@ def scan(
             except TransportError as exc:
                 consecutive_errors += 1
                 if consecutive_errors >= MAX_CONSECUTIVE_SEND_ERRORS:
-                    result.aborted = f"连续 {consecutive_errors} 次发送失败, 疑似无 ACK: {exc}"
+                    result.aborted = f"连续 {consecutive_errors} 次发送失败: {exc}"
                     result.elapsed_s = time.monotonic() - started
                     return result
                 continue

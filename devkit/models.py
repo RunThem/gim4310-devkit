@@ -124,7 +124,7 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     ),
     ConfigSpec(CONFIG_INT, 0x16, "过压门限", "V"),
     ConfigSpec(CONFIG_INT, 0x17, "低压门限", "V"),
-    ConfigSpec(CONFIG_INT, 0x18, "CAN 波特率", "bps", note="数值编码手册未定义, 待确认"),
+    ConfigSpec(CONFIG_INT, 0x18, "CAN 波特率", "bps", note="数值即波特率 bps, 实测 1000000 = 1 Mbps"),
     ConfigSpec(CONFIG_INT, 0x19, "弱磁默认 KP"),
     ConfigSpec(CONFIG_INT, 0x1A, "弱磁默认 KI"),
     ConfigSpec(CONFIG_INT, 0x1C, "CAN 协议", note="0=GIM(默认), 1=MIT"),

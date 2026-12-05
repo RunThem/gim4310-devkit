@@ -41,7 +41,7 @@ ALLOWED_COMMANDS: frozenset[int] = frozenset(READ_ONLY_COMMANDS)
 
 #: 设备发现专用: **整帧字节级**白名单(不是命令字级放行). 见 docs/05.
 #:
-#: 为什么需要: AGENTS §8 Q3 未确认配置项 `0x1C` 是 GIM(0) 还是 MIT(1). 标准只读帧
+#: 为什么需要: 协议模式在扫描前未知, 配置项 `0x1C` 可能是 GIM(0) 也可能是 MIT(1). 标准只读帧
 #: 尾部为 0, 在 MIT 解析下 12 位力矩码 `t_int = ((B6 & 0x0F) << 8) | B7 = 0`, 即
 #: `t = -A`(满负偏); 电驱若已使能会立刻输出满负力矩(docs/03 §4). 故"ID 未知 +
 #: 协议未知"时, 不能拿 B1/B2 去扫 ID.
@@ -50,8 +50,8 @@ ALLOWED_COMMANDS: frozenset[int] = frozenset(READ_ONLY_COMMANDS)
 #: 对应 `t ≈ 0`; 同时 KP = KD = 0, 位置项与速度项都不产生力矩. 在 GIM 解析下它们
 #: 仍落在只读命令字上, 只多了一个非零的保留字节.
 #:
-#: 实测换算(以 A = 1755 N·m 的上界口径): 标准 B1/B2 为 -1755 N·m, 本组帧为 +0.43 N·m,
-#: 即半 LSB 的量化残差, 相差约 4000 倍.
+#: 力矩量化残差(本机实测 Kt = 0.066 N·m/A, 减速比 10, A = 148.5 N·m): 标准 B1/B2 为 -148.5 N·m,
+#: 本组零力矩帧为 +0.036 N·m, 即半 LSB(A/4095), 相差 4096 倍.
 DISCOVERY_PROBES: frozenset[bytes] = frozenset(
     {
         # GIM: 读极对数(0x00/0x00); MIT: pos=+0.39 rad, KP=KD=0, t=0
@@ -98,7 +98,7 @@ def assert_read_only(frame: bytes, *, context: str = "") -> int:
     data = bytes(frame)
     if len(data) != FRAME_LEN:
         raise SafetyViolation(f"帧长必须为 {FRAME_LEN} 字节, 实际 {len(data)} 字节(拒绝发送)")
-    # 整帧精确匹配优先: 这 3 帧在 MIT 解析下力矩为零, 是唯一可跨协议使用的手段
+    # 整帧精确匹配优先: 这些帧在 MIT 解析下力矩为零, 是唯一可跨协议使用的手段
     if data in DISCOVERY_PROBES:
         return data[0]
     cmd = data[0]

@@ -3,8 +3,8 @@
 
 用法:
     python devkit.py ports
-    python devkit.py version --id 1 --bitrate 1M            # dry-run, 不发帧
-    python devkit.py snapshot --id 1 --bitrate 1M --send    # 真正发送只读查询
+    python devkit.py version --id 0x201 --host-id 0x202 --bitrate 1M           # dry-run, 不发帧
+    python devkit.py snapshot --id 0x201 --host-id 0x202 --bitrate 1M --send    # 真正发送只读查询
     python devkit.py sim --full                             # 无硬件自检
     python devkit.py plan torque --nm 0.1 --duration 200    # 离线编码控制帧(不发送)
 

@@ -124,7 +124,11 @@ class GimClient:
 
     @property
     def reply_ids(self) -> set[int]:
-        """可接受的应答报文 ID. 手册未定义, 故同时接受电驱 ID 与上位机 ID."""
+        """可接受的应答报文 ID.
+
+        电驱用上位机 ID(配置项 `0x13`)作应答仲裁 ID, 本机实测目标 `0x201` / 应答 `0x202`.
+        故同时接受电驱 ID 与 `host_id`; 未给 `host_id` 时只接受目标 ID 本身.
+        """
         ids = {self.drive_id}
         if self.host_id is not None:
             ids.add(self.host_id)

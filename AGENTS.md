@@ -290,3 +290,4 @@ torque_float = torque_int * (450*Kt*GR)/4095 - 225*Kt*GR   # N·m
 |---|---|
 | 2026-12-06 | 首版：从 `接口协议手册.pdf`(rev2.2) 与 `MIT协议手册.pdf`(rev1.4) 提取协议事实；实测确认 PCAN-USB 适配器与 python-can 环境；记录 §6 文档缺陷 7 项、§8 待确认 8 项 |
 | 2026-12-06 | 新增 `docs/` 两份 Markdown 全文转录（逐页核对表结构）；本文件增 §0 阅读顺序；修正 §4.2（`0xB5` 未列入表4）与 §6 第 3 条 |
+| 2026-12-06 | 新增 `devkit.py` + `devkit/`：GIM 协议只读工具。默认 dry-run（不打开适配器），白名单外命令在 `GuardedTransport.send()` 即抛 `SafetyViolation`，无控制通道；`plan` 仅离线编码控制帧。离线测试 41 项通过。**尚未对实机发送任何帧** |

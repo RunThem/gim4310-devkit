@@ -227,12 +227,10 @@ class MockGimDrive:
             omega = rpm * RPM_TO_RAD_S
             torque = math.copysign(self.friction_nm * 1.5, omega) if abs(omega) > 1e-9 else 0.0
         elif self.mode == "position":
+            omega = 0.0  # 位置模式要么在巡航, 要么静止; 到点为止, 不受 Duration 截断
             delta = self._target - self.angle_rad
-            if active and abs(delta) > 1e-4:
-                omega = math.copysign(self._cruise_rad_s, delta)
-                if abs(omega * dt) >= abs(delta):
-                    self.angle_rad = self._target
-                    omega = 0.0
+            if abs(delta) > 1e-4:
+                omega = math.copysign(min(self._cruise_rad_s, abs(delta) / dt), delta)
             torque = math.copysign(self.friction_nm * 1.5, omega) if abs(omega) > 1e-9 else 0.0
         elif self.mode == "torque":
             if active:

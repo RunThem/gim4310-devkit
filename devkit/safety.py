@@ -17,7 +17,7 @@ devkit 具备完整的控制与写入能力, 因此安全边界不再靠"没有�
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import IntEnum
 from math import isfinite, pi
 
@@ -275,7 +275,7 @@ _MAX_FIELDS = ("max_rpm", "max_torque_nm", "max_duration_s", "max_move_rad", "ma
 
 def sanitize_limits(base: Limits | None = None, **overrides: float) -> Limits:
     """在 `base` 上应用覆盖值, 并夹到绝对上限以内. 非正数或非有限值视为参数错误."""
-    values = dict(base or Limits())
+    values = asdict(base or Limits())
     for key, value in overrides.items():
         if key not in _MAX_FIELDS:
             raise ConfigError(f"未知的限值项: {key}")

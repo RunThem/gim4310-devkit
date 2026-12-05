@@ -301,9 +301,10 @@ class GimClient:
                 frame,
             )
 
-    def _ack(self, request: bytes, label: str, expect: int | None = None) -> Ack:
+    def _ack(self, request: bytes, label: str, expect: tuple[int, ...] | None = None) -> Ack:
+        """发送只有响应码的命令. 应答 RES 非 0 时抛 ResponseError."""
         cmd = request[0]
-        ex = self._exchange(request, label, (expect or cmd,))
+        ex = self._exchange(request, label, expect or frames.response_commands(cmd))
         if not ex.sent:
             return Ack(cmd, 0, ex, "dry-run: 未发送, 仅显示计划帧")
         assert ex.reply is not None
@@ -315,6 +316,7 @@ class GimClient:
         if not ex.sent:
             return frames.Feedback(cmd, 0, 0, 0, 0.0, 0, 0.0, 0, None, "dry-run: 未发送, 仅显示计划帧")
         assert ex.reply is not None
+        self._check(ex.reply, cmd)
         return frames.decode_feedback(ex.reply, self.model)
 
     def _check_duration(self, duration_ms: int) -> None:
@@ -567,10 +569,7 @@ class GimClient:
         if spec is not None and spec.readonly:
             raise ConfigError(f"配置项 {spec.key}({spec.name})只读, 不可写")
         request = frames.encode_write_config(conf_type, conf_id, value)
-        ack = self._ack(request, f"修改配置项 {spec.name if spec else conf_id:02X}")
-        if ack.exchange.sent:
-            self._check(ack.exchange.reply, frames.CMD_WRITE_CONFIG)
-        return ack
+        return self._ack(request, f"修改配置项 {spec.name if spec else conf_id:02X}")
 
     def write_param(self, para_id: int, value: int) -> Ack:
         """`0xA1` 修改参数项(控制环增益). 需 WRITE 级."""
@@ -578,10 +577,7 @@ class GimClient:
         self.require(Risk.WRITE)
         spec = param_spec(para_id)
         request = frames.encode_write_param(para_id, value)
-        ack = self._ack(request, f"修改参数项 {spec.name if spec else f'0x{para_id:02X}'}")
-        if ack.exchange.sent:
-            self._check(ack.exchange.reply, frames.CMD_WRITE_PARAM)
-        return ack
+        return self._ack(request, f"修改参数项 {spec.name if spec else f'0x{para_id:02X}'}")
 
     def refresh_config(self) -> Ack:
         """`0x82` 刷新配置, 使已修改的配置项生效. 需 WRITE 级."""
@@ -600,16 +596,14 @@ class GimClient:
         return self._ack(frames.encode_reset_config(), "重置配置")
 
     def calibrate(self, cali_type: int) -> Ack:
-        """`0xB5` 校准: 电机将自行转动. 需 DESTRUCTIVE 级."""
+        """`0xB5` 校准: 电机将自行转动. 需 DESTRUCTIVE 级.
+
+        手册把该应答首字节印为 0xB4, 与获取指标项冲突; 应答匹配同时容忍两值
+        (`frames.response_commands`), RES 都在 BYTE2.
+        """
         self.require_gim()
         self.require(Risk.DESTRUCTIVE)
-        ack = self._ack(frames.encode_calibrate(cali_type), "校准", expect=frames.CMD_CALIBRATE)
-        if ack.exchange.sent:
-            # 手册把该应答首字节印为 0xB4, 应答匹配需同时容忍两值
-            reply = ack.exchange.reply
-            if reply is not None and reply[0] == frames.CMD_INDICATOR:
-                ack = Ack(frames.CMD_CALIBRATE, frames.res_code(reply), ack.exchange)
-        return ack
+        return self._ack(frames.encode_calibrate(cali_type), "校准")
 
     def upgrade_mode(self) -> Exchange:
         """`0xC1` 进入升级模式: 电驱不再回复, 需重新上电. 需 DESTRUCTIVE 级."""

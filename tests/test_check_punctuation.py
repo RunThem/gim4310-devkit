@@ -261,6 +261,16 @@ class FileTest(unittest.TestCase):
             path.write_text("x", encoding="utf-8")
             self.assertEqual(is_candidate(path), expected, name)
 
+    def test_extensionless_hook_is_candidate(self) -> None:
+        path = self.root / "pre-commit"
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertTrue(is_candidate(path), "无扩展名的 git 钩子必须被检查")
+
+    def test_hook_in_this_repo_is_scanned(self) -> None:
+        path = REPO_ROOT / ".githooks" / "pre-commit"
+        self.assertTrue(is_candidate(path))
+        self.assertIn(path, iter_repo_files())
+
 
 class CliTest(unittest.TestCase):
     """退出码与输出格式."""

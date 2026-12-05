@@ -276,7 +276,10 @@ def read_text(path: Path) -> str | None:
 
 
 def is_candidate(path: Path) -> bool:
-    return path.is_file() and path.suffix.lower() in SOURCE_SUFFIXES
+    """是否纳入检查: 扩展名命中, 或文件名在 NAMED_FILES 里(如 git 钩子)."""
+    if not path.is_file():
+        return False
+    return path.suffix.lower() in SOURCE_SUFFIXES or path.name in NAMED_FILES
 
 
 def iter_repo_files(root: Path = REPO_ROOT) -> list[Path]:

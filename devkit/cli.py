@@ -515,7 +515,10 @@ def cmd_safety(args) -> int:
     print("\n硬上限(命令行 --max-* 只能在硬上限以内调整):")
     for key, value in CEILING.__dict__.items():
         print(f"  {key} = {value:g}")
-    print("\n运动类命令(spin/move/jog/torque)固定走: 倒计时 -> 前置检查 -> 启动 -> 速度 0 -> 指令 -> 监视 -> 停止.")
+    print("\n运动类命令(spin/move/jog/torque)固定走: 倒计时 -> 前置检查 -> 速度 0 覆盖残留指令 -> 启动 -> "
+          "速度 0 保持 -> 指令 -> 监视 -> 停止 -> 核对静止.")
+    print("实机定案(docs/06 §6.2): 只有 0x92 能停车. Duration 到期不停车, 0x97 中止也不停车;")
+    print("电驱保存最后一条控制指令并在使能瞬间执行; 未使能时控制帧照样回 RES=0.")
     return EXIT_OK
 
 
@@ -1341,8 +1344,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_param)
 
     # 安全帧与维护
-    add("stop", cmd_stop, "停止电机(0x92), 任何时候都能发")
-    add("abort", cmd_abort, "中止当前控制指令(0x97), 保持使能")
+    add("stop", cmd_stop, "停止电机(0x92), 任何时候都能发; 唯一能停车的帧")
+    add("abort", cmd_abort, "中止当前控制指令(0x97), 保持使能; 实机测得不能停车, 停车请用 stop")
     add("clear", cmd_clear, "消除异常(0xB3), 需 --yes; 先定位根因")
     p_cali = add("calibrate", cmd_calibrate, "校准(0xB5), 电机自行转动, 需 --yes --confirm CALIBRATE")
     p_cali.add_argument("--cali-type", dest="cali_type", type=_int_auto, default=0, choices=(0, 1))

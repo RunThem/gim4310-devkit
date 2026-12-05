@@ -158,7 +158,33 @@ class TripTest(unittest.TestCase):
         self.assertFalse(drive.enabled)
 
 
+class _LyingStopDrive(MockGimDrive):
+    """第一次停止帧回 RES=0 却没真停: 用来验证停止后会核对轴是否静止."""
+
+    stops = 0
+
+    def handle(self, frame: bytes) -> bytes | None:
+        data = bytes(frame)
+        if data[0] == 0x92:
+            self.stops += 1
+            if self.stops == 1:
+                self.control_log.append(0x92)
+                return bytes([0x92, 0x00, 0, 0, 0, 0, 0, 0])
+        return super().handle(data)
+
+
 class AlwaysStopTest(unittest.TestCase):
+    def test_axis_still_moving_after_stop_is_detected_and_stopped_again(self) -> None:
+        drive, runner, client = make_runner(_LyingStopDrive(drive_id=0x201, host_id=0x202))
+        runner.settle_s = 0.15
+        report = runner.run(runner.plan_spin(30, 0.3))
+        self.assertFalse(report.ok)
+        self.assertTrue(any("仍在转动" in trip for trip in report.trips), report.trips)
+        self.assertGreaterEqual(len(report.stop_res), 2)
+        self.assertFalse(drive.enabled)
+        self.assertEqual(drive.rpm, 0.0)
+        client.close()
+
     def test_neutralize_rejected_never_enables(self) -> None:
         drive, runner, _ = make_runner(_NeutralizeRejectedDrive(drive_id=0x201, host_id=0x202))
         with self.assertRaises(ResponseError):

@@ -492,7 +492,25 @@ class ControlApiTest(unittest.TestCase):
         self.assertEqual(fb.res_code, 0)
         self.assertEqual(drive.mode, "torque")
         self.assertTrue(client.abort().ok)
+        self.assertEqual(drive.mode, "torque")  # 0x97 中止不停车(实机定案)
+        self.assertTrue(client.stop().ok)
         self.assertEqual(drive.mode, "")
+        self.assertFalse(drive.enabled)
+
+    def test_duration_expiry_does_not_stop_motion(self):
+        """实机定案: Duration 到期不停车, 只有 0x92 能停."""
+        drive = MockGimDrive()
+        client = self._client(drive, Risk.MOTION)
+        client.connect()
+        client.start()
+        client.speed(30, 300)
+        drive._advance(time.monotonic() + 1.0)
+        self.assertAlmostEqual(drive.rpm, 30.0, delta=0.5)  # 300 ms 早已到期, 仍在转
+        client.abort()
+        drive._advance(time.monotonic() + 0.5)
+        self.assertAlmostEqual(drive.rpm, 30.0, delta=0.5)
+        client.stop()
+        self.assertEqual(drive.rpm, 0.0)
 
     def test_write_config_persists_and_readonly_item_is_refused(self):
         drive = MockGimDrive()

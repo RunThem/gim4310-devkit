@@ -217,7 +217,8 @@ class MockGimDrive:
         if dt <= 0:
             return
         dt = min(dt, 0.5)
-        active = self.enabled and bool(self.mode) and (now - self._cmd_at) < self._duration_s
+        # 与实机一致: Duration 到期不结束指令, 只有停止帧能停车
+        active = self.enabled and bool(self.mode)
         omega, torque = self.omega_rad_s, 0.0
 
         if not self.enabled:
@@ -358,7 +359,7 @@ class MockGimDrive:
                 self._stopped_at = time.monotonic()
                 self.rest()
             else:
-                self.rest()
+                pass  # 0x97 中止: 与实机一致, RES=0 但不停车(只有 0x92 能停车)
             return bytes([cmd, 0x00, 0, 0, 0, 0, 0, 0])
 
         if cmd in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):

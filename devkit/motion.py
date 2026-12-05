@@ -12,11 +12,13 @@
 - 电驱会保存最后一条控制指令并在使能瞬间执行, 未使能时控制帧同样被接受并保存, 所以
   启动**之前**先发速度 0 把残留指令覆盖掉(实机定案, docs/06 §6.2);
 - 停止后约 0.3~0.4 s 内启动帧回 RES=1, 启动带固定间隔的重试;
-- 主指令自带 Duration; 电驱侧到期是否自行停车尚未实机确认, 上位机不依赖它;
+- 主指令自带 Duration, 但实机到期**不会**停车; `0x97` 中止也不能停车. 唯一能停的是 `0x92`,
+  所以监视循环与 finally 里的停止帧是仅有的兜底(docs/06 §6.2). 上位机进程被强杀时没有
+  人发停止帧; 总线断开时电驱是否自停尚未实测, 不得假设会停;
 - 监视: 按固定频率读 `0x14` 转速 / `0x13` 角度 / 温度 / `0x09` Iq, 超速, 过温或电驱报
   异常即跳闸;
 - 停止写在 `finally`: 无论正常结束, 跳闸, 异常还是 Ctrl-C, 只要尝试过使能就一定补发
-  停止帧. 停止无应答时再补一帧 `0x97` 中止.
+  停止帧; 停止后核对轴确实静止, 仍在转动则再补发停止帧并提示现场处置.
 """
 
 from __future__ import annotations
@@ -492,7 +494,12 @@ class MotionRunner:
             self.emit("trip", reason=report.trips[-1])
 
     def _safe_stop(self, report: MotionReport) -> None:
-        """兜底停止: 不抛异常, 结果记入报告."""
+        """兜底停止: 不抛异常, 结果记入报告.
+
+        实机定案(docs/06 §6.2): 只有 `0x92` 能停车. Duration 到期不停, `0x97` 中止也不停
+        (RES=0 但轴继续转). 所以这里只反复发 `0x92`; 全部无应答时再补一帧 `0x97`(不指望它
+        停车), 并明确提示现场处置. 停止后还要核对轴确实静止.
+        """
         for _ in range(STOP_ATTEMPTS):
             try:
                 res = self.client.stop().res_code
@@ -505,14 +512,16 @@ class MotionRunner:
             self.sleep(STOP_GAP_S)
         if report.stop_res and report.stop_res[-1] != 0:
             try:
-                report.stop_res.append(self.client.abort().res_code)
+                self.client.abort()
             except (DevkitError, OSError):
-                report.stop_res.append(-1)
-            if report.stop_res[-1] != 0:
-                report.trips.append("停止帧与中止帧均无应答: 请确认电驱供电与总线, 并现场确认轴已停止")
-                self.emit("trip", reason=report.trips[-1])
+                pass
+            report.trips.append(
+                f"停止帧无应答(0x92 已发 {len(report.stop_res)} 次, 另补 0x97): "
+                "只有 0x92 能停车, 请立即现场确认轴已停止, 必要时切断电驱供电"
+            )
+            self.emit("trip", reason=report.trips[-1])
         # 停止后的收敛采样: 看轴是否真的停了
-        settle_end = self.clock() + 0.3
+        settle_end = self.clock() + self.settle_s
         while self.clock() < settle_end:
             self.sleep(self.period_s)
             try:
@@ -525,6 +534,17 @@ class MotionRunner:
                 report.peak_rpm = max(report.peak_rpm, abs(sample.rpm))
             if sample.angle_rad is not None:
                 report.angle_end = sample.angle_rad
+        still_moving = report.rpm_before_stop is not None and abs(report.rpm_before_stop) > STANDSTILL_RPM
+        if still_moving:
+            try:
+                report.stop_res.append(self.client.stop().res_code)
+            except (DevkitError, OSError):
+                report.stop_res.append(-1)
+            report.trips.append(
+                f"停止 {self.settle_s:g} s 后轴仍在转动: {report.rpm_before_stop:+.1f} RPM, 已补发停止帧; "
+                "请现场确认轴已停止"
+            )
+            self.emit("trip", reason=report.trips[-1])
         try:
             fault = self.client.read_fault().value
             report.fault_after = None if fault is None else int(fault)

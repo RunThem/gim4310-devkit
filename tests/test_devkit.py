@@ -234,7 +234,7 @@ class FeedbackDecodeTest(unittest.TestCase):
         self.assertAlmostEqual(high.pos_rad, 12.5, places=4)
 
     def test_real_frames_position_is_low_byte_first(self):
-        """实机采样(docs/06 §5): 位置按手册公式解出 -6.4727 / +5.3462 rad, 与指标 0x13
+        """实机采样(docs/05 §2): 位置按手册公式解出 -6.4727 / +5.3462 rad, 与指标 0x13
         (5.4932 / 6.1278 rad)不符; 低字节在前则为 5.4923 / 6.1244 rad."""
         still = frames.decode_feedback(bytes.fromhex("94 00 20 3D B8 7F F7 FF"))
         self.assertEqual(still.temp_c, 32)

@@ -138,11 +138,11 @@ COMMAND_CONFIRM_PHRASES: dict[int, str] = {
 }
 
 
-#: 设备发现专用: **整帧字节级**白名单. 见 docs/05.
+#: 设备发现专用: **整帧字节级**白名单. 见 docs/04 §3.
 #:
 #: 为什么需要: 协议模式在扫描前未知, 配置项 `0x1C` 可能是 GIM(0) 也可能是 MIT(1). 标准只读帧
 #: 尾部为 0, 在 MIT 解析下 12 位力矩码 `t_int = ((B6 & 0x0F) << 8) | B7 = 0`, 即
-#: `t = -A`(满负偏); 电驱若已使能会立刻输出满负力矩(docs/03 §4). 故"ID 未知 +
+#: `t = -A`(满负偏); 电驱若已使能会立刻输出满负力矩(docs/05 §5). 故"ID 未知 +
 #: 协议未知"时, 不能拿 B1/B2 去扫 ID.
 #:
 #: 下列帧把 BYTE6 低 4 位置为 `0x8`, 使 `t_int = 0x800 = 2048`, 恰为 12 位量程中点,
@@ -324,7 +324,7 @@ def sanitize_limits(base: Limits | None = None, **overrides: float) -> Limits:
 def overspeed_trip_rpm(target_rpm: float, limits: Limits) -> float:
     """速度/位置模式的超速跳闸阈值.
 
-    空载低速下速度环会越过目标(docs/06 §6.1 实测 5 RPM 目标峰值 11.1), 故阈值取
+    空载低速下速度环会越过目标(docs/05 §1 实测 5 RPM 目标峰值 11.1), 故阈值取
     "目标 x factor" 与 "目标 + margin" 中较大者, 再受绝对转速上限约束.
     """
     target = abs(float(target_rpm))

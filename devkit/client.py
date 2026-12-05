@@ -7,7 +7,7 @@
 2. `dry_run=True` 时根本不碰传输层, 只返回"计划帧";
 3. `connect()` 先用双协议安全探针确认 `0x1C = 0`(GIM 模式)并自动读回应答 ID;
    MIT 模式下拒绝一切 GIM 帧, 因为 GIM 的 `0x92`/`B2` 等尾部全零的帧在 MIT 解析下
-   等于满负力矩(docs/05 §4);
+   等于满负力矩(docs/05 §5);
 4. `ensure_no_fault()` 在发任何非 B2 帧之前先读异常(AGENTS §2.1 / §2.3-1).
 """
 
@@ -212,7 +212,7 @@ class GimClient:
         if self.protocol == "mit":
             raise LinkStateError(
                 "电驱处于 MIT 模式(配置项 0x1C != 0). GIM 帧在该模式下会被当作 MIT 动态帧解析, "
-                "尾部全零即满负力矩(docs/05 §4), 故拒绝发送. 切回 GIM 需改写配置项 0x1C, "
+                "尾部全零即满负力矩(docs/05 §5), 故拒绝发送. 切回 GIM 需改写配置项 0x1C, "
                 "本工具不提供 MIT 模式下的发送通道.",
                 "mit",
             )

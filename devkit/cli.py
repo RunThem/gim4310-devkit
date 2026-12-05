@@ -517,7 +517,7 @@ def cmd_safety(args) -> int:
         print(f"  {key} = {value:g}")
     print("\n运动类命令(spin/move/jog/torque)固定走: 倒计时 -> 前置检查 -> 速度 0 覆盖残留指令 -> 启动 -> "
           "速度 0 保持 -> 指令 -> 监视 -> 停止 -> 核对静止.")
-    print("实机定案(docs/06 §6.2): 只有 0x92 能停车. Duration 到期不停车, 0x97 中止也不停车;")
+    print("实机定案(docs/05 §1): 只有 0x92 能停车. Duration 到期不停车, 0x97 中止也不停车;")
     print("电驱保存最后一条控制指令并在使能瞬间执行; 未使能时控制帧照样回 RES=0.")
     return EXIT_OK
 
@@ -737,7 +737,7 @@ def cmd_discover(args) -> int:
         print(f"\n未命中. 已发 {result.probes_sent} 帧, 耗时 {result.elapsed_s:.2f} s, 未收到任何应答.", file=info_stream)
         print(
             "判读: 无应答说明电驱未上电, 不在所扫 ID 段内, 拒绝这些探针(固件严格校验保留字节), "
-            "或处于升级模式. 确认 --range 已覆盖 1-127 与 128-1023 两段; 下一步查 docs/05 §6 的分支表.",
+            "或处于升级模式. 确认 --range 已覆盖 1-127 与 128-1023 两段; 下一步查 docs/04 §7 的无应答排查.",
             file=info_stream,
         )
         return EXIT_PROTOCOL

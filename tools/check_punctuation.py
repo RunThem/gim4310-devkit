@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """拒绝仓库内任何文本文件中的中文全角标点.
 
-规则出处:`AGENTS.md` §9.1(强制).回复,代码,注释,文档一律使用英文半角标点.
-本工具是该规则的唯一裁决点,与 `devkit/safety.py` 之于只读红线同构:
-规则写在文档里,但**判定只在这一个函数**里,避免多处各写一份字符表.
+规则出处: `AGENTS.md` §9.1(强制). 回复, 代码, 注释, 文档一律使用英文半角标点.
+本工具是该规则的唯一裁决点, 与 `devkit/safety.py` 之于只读红线同构:
+规则写在文档里, 但**判定只在这一个函数**里, 避免多处各写一份字符表.
 
 用法:
 
@@ -21,18 +21,18 @@
 
 设计取舍:
 
-1. **替换后按需补一个空格**."状态:正常" 要改成 "状态: 正常",而不是照抄成 "状态:正常".
-   `,` `.` `;` `:` `?` `!` 后接非空白,且后接的不是收尾标点时,补一个半角空格;
-   行尾,已有空白,或后接 `)` `]` `"` 一类收尾标时时不补.
-   括号,引号,破折号,省略号的另一侧不补,避免 "工程师) 的" 这种中英混排伪空格.
-2. **检查器自身不含全角字面量**.字符表以码位 + `chr()` 构造,注释只写英文名,
-   否则工具会把自己判成违规,与 linter 忽略自身的惯例冲突.
-3. **不自动改写于钩子中**.pre-commit 只做检查并让提交失败,--fix 是显式动作,
-   由人决定.钩子静默改文件会让人不知道发生了什么.
-4. **不改动二进制/非 UTF-8 文件**.含 NUL 字节或无法按 UTF-8 解码的文件直接跳过,
+1. **替换后按需补一个空格**. "状态:正常" 要改成 "状态: 正常", 而不是照抄成 "状态:正常".
+   `,` `.` `;` `:` `?` `!` 后接非空白, 且后接的不是收尾标点时, 补一个半角空格;
+   行尾, 已有空白, 或后接 `)` `]` `"` 一类收尾标点时不补.
+   括号, 引号, 破折号, 省略号的另一侧不补, 避免 "工程师) 的" 这种中英混排伪空格.
+2. **检查器自身不含全角字面量**. 字符表以码位 + `chr()` 构造, 注释只写英文名,
+   否则工具会把自己判成违规, 与 linter 忽略自身的惯例冲突.
+3. **不自动改写于钩子中**. pre-commit 钩子只做检查并让提交失败, `--fix` 是显式动作,
+   由人决定. 钩子静默改文件会让人不知道发生了什么.
+4. **不改动二进制/非 UTF-8 文件**. 含 NUL 字节或无法按 UTF-8 解码的文件直接跳过,
    不报错也不写回.
-5. **只处理被替换的那个字符**.原文本来就是半角的标点(`devkit.py`,`2.5`,`f(a,b)`)
-   一律不碰,因此不需要"这个点号是小数点还是句号"的判断,也不会误改代码.
+5. **只处理被替换的那个字符**. 原文本来就是半角的标点(`devkit.py`, `2.5`, `f(a,b)`)
+   一律不碰, 因此不需要"这个点号是小数点还是句号"的判断, 也不会误改代码.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-#: 参与检查的扩展名.PDF/PNG 等二进制不在其中,由扩展名先挡一层.
+#: 参与检查的扩展名. PDF/PNG 等二进制不在其中, 由扩展名先挡一层.
 SOURCE_SUFFIXES = frozenset(
     {
         ".py",
@@ -62,7 +62,7 @@ SOURCE_SUFFIXES = frozenset(
     }
 )
 
-#: 无扩展名但必须检查的文本文件.少了这一项, `--all` 会漏掉 git 钩子本身.
+#: 无扩展名但必须检查的文本文件. 少了这一项, `--all` 会漏掉 git 钩子本身.
 NAMED_FILES = frozenset(
     {
         "pre-commit",
@@ -87,10 +87,10 @@ EXCLUDED_DIRS = frozenset(
     }
 )
 
-#: 全角标点 -> 半角标点.键为码位的十六进制串,值为替换文本.
+#: 全角标点 -> 半角标点. 键为码位的十六进制串, 值为替换文本.
 #:
-#: 用码位而非字面量书写:工具不能包含它自己要禁的字符(见模块 docstring 第 2 条).
-#: 注释只写字符的英文名,不写字形本身,原因同上.
+#: 用码位而非字面量书写: 工具不能包含它自己要禁的字符(见模块 docstring 第 2 条).
+#: 注释只写字符的英文名, 不写字形本身, 原因同上.
 _PUNCT_TABLE: tuple[tuple[str, str], ...] = (
     # --- CJK-specific punctuation ---
     ("3000", " "),  # ideographic space
@@ -149,19 +149,19 @@ _PUNCT_TABLE: tuple[tuple[str, str], ...] = (
     ("ff5e", "~"),  # fullwidth tilde
 )
 
-#: 刻意不纳入禁令的邻近字符.列在此处是为了让"为什么它没被报"有据可查.
+#: 刻意不纳入禁令的邻近字符. 列在此处是为了让"为什么它没被报"有据可查.
 ALLOWED_NEIGHBOURS: dict[str, str] = {
-    "\u00b7": "U+00B7 MIDDLE DOT(拉丁补充区,非全角),用作行内分隔符,如 `0x00` 极对数 · `0x01`",
-    "\u00b0": "U+00B0 度符号,非标点",
-    "\u00b1": "U+00B1 正负号,非标点",
-    "\u03a9": "U+03A9 欧姆,单位符号",
-    "\u03c0": "U+03C0 圆周率,常量符号",
+    "\u00b7": "U+00B7 MIDDLE DOT(拉丁补充区, 非全角), 用作行内分隔符, 如 `0x00` 极对数 · `0x01`",
+    "\u00b0": "U+00B0 度符号, 非标点",
+    "\u00b1": "U+00B1 正负号, 非标点",
+    "\u03a9": "U+03A9 欧姆, 单位符号",
+    "\u03c0": "U+03C0 圆周率, 常量符号",
 }
 
-#: 替换结果落在这个集合里时,其后补一个空格(只针对被替换的字符).
+#: 替换结果落在这个集合里时, 其后补一个空格(只针对被替换的字符).
 SPACED_AFTER = frozenset(",.;:?!")  # noqa: SIM905 - 字符集比 list 更能表达语义
 
-#: 紧邻其前不补空格的字符:收尾标点(半角与全角都列出,因为全角还在源文里).
+#: 紧邻其前不补空格的字符: 收尾标点(半角与全角都列出, 因为全角还在源文里).
 #:
 #: `*` 与 `_` 也在其中: 句号紧接 `**` 时补空格会把收尾强调符变成 "** ", markdown
 #: 粗体随即失效, 这是语义损失, 比排版拥挤更不可接受. `|` 同理, 避免表格单元格尾随空格.
@@ -190,7 +190,7 @@ _NO_SPACE_BEFORE = frozenset(",.;:?!)]}\"'*_|") | frozenset(
 
 @dataclass(frozen=True)
 class Issue:
-    """一处违规.line/column 均为 1 基,column 按字符数而非字节数计."""
+    """一处违规. line/column 均为 1 基, column 按字符数而非字节数计."""
 
     path: str
     line: int
@@ -216,12 +216,12 @@ class Issue:
 
 
 def build_mapping() -> dict[str, str]:
-    """把码位表展开为 char -> replacement.只在这里构造,调用方不得另建副本."""
+    """把码位表展开为 char -> replacement. 只在这里构造, 调用方不得另建副本."""
     return {chr(int(code, 16)): repl for code, repl in _PUNCT_TABLE}
 
 
 def scan_text(text: str, path: str = "<text>") -> list[Issue]:
-    """扫描一段文本,按出现顺序返回全部违规.纯函数,不做 IO."""
+    """扫描一段文本, 按出现顺序返回全部违规. 纯函数, 不做 IO."""
     mapping = build_mapping()
     issues: list[Issue] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -233,9 +233,9 @@ def scan_text(text: str, path: str = "<text>") -> list[Issue]:
 
 
 def fix_text(text: str) -> tuple[str, int]:
-    """按映射替换并补空格.返回 (新文本, 改动字符数).纯函数.
+    """按映射替换并补空格. 返回 (新文本, 改动字符数). 纯函数.
 
-    改动字符数包含替换与补入的空格,便于 CLI 汇报"动了多少处".
+    改动字符数包含替换与补入的空格, 便于 CLI 汇报"动了多少处".
     """
     mapping = build_mapping()
     out: list[str] = []
@@ -258,10 +258,10 @@ def fix_text(text: str) -> tuple[str, int]:
 
 
 def read_text(path: Path) -> str | None:
-    """按 UTF-8 读取;二进制或非 UTF-8 返回 None(跳过而非报错).
+    """按 UTF-8 读取; 二进制或非 UTF-8 返回 None(跳过而非报错).
 
-    直接按字节解码而非用 `open()` 的文本模式:后者会做换行翻译,写回时可能
-    把 CRLF 变成 LF,那不是本工具的职责.
+    直接按字节解码而非用 `open()` 的文本模式: 后者会做换行翻译, 写回时可能
+    把 CRLF 变成 LF, 那不是本工具的职责.
     """
     try:
         raw = path.read_bytes()
@@ -283,7 +283,7 @@ def is_candidate(path: Path) -> bool:
 
 
 def iter_repo_files(root: Path = REPO_ROOT) -> list[Path]:
-    """遍历仓库内所有候选文件,跳过 EXCLUDED_DIRS.结果按路径排序,便于稳定输出."""
+    """遍历仓库内所有候选文件, 跳过 EXCLUDED_DIRS. 结果按路径排序, 便于稳定输出."""
     found: list[Path] = []
     for path in sorted(root.rglob("*")):
         if any(part in EXCLUDED_DIRS for part in path.parts):
@@ -294,7 +294,7 @@ def iter_repo_files(root: Path = REPO_ROOT) -> list[Path]:
 
 
 def expand_targets(targets: list[str]) -> list[Path]:
-    """把 CLI 参数展开为文件列表.目录递归,文件直取,不存在的路径报错."""
+    """把 CLI 参数展开为文件列表. 目录递归, 文件直取, 不存在的路径报错."""
     files: list[Path] = []
     for target in targets:
         path = Path(target)
@@ -355,7 +355,7 @@ def staged_files() -> list[Path]:
 def check_files(
     files: list[Path], *, fix: bool, from_index: bool = False
 ) -> tuple[list[Issue], int]:
-    """检查(或修复)给定文件.返回 (残留违规, 已修复字符数).
+    """检查(或修复)给定文件. 返回 (残留违规, 已修复字符数).
 
     `from_index=True` 时读索引内容且不允许改写(索引不可就地重写).
     """
@@ -378,7 +378,7 @@ def check_files(
 
 
 def display_name(path: Path) -> str:
-    """仓库内文件用相对路径输出,便于编辑器跳转与 diff 阅读."""
+    """仓库内文件用相对路径输出, 便于编辑器跳转与 diff 阅读."""
     try:
         return path.resolve().relative_to(REPO_ROOT).as_posix()
     except ValueError:
@@ -398,9 +398,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="只检查 git 暂存区中的文件; 判定依据是索引里的对象, 不是工作区文件",
     )
     parser.add_argument("--fix", action="store_true", help="就地改写为半角标点")
-    parser.add_argument("--table", action="store_true", help="打印映射表与例外清单,然后退出")
-    parser.add_argument("--json", action="store_true", help="以 JSON 输出结果,便于机器消费")
-    parser.add_argument("--quiet", "-q", action="store_true", help="只输出汇总,不逐条列违规")
+    parser.add_argument("--table", action="store_true", help="打印映射表与例外清单, 然后退出")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出结果, 便于机器消费")
+    parser.add_argument("--quiet", "-q", action="store_true", help="只输出汇总, 不逐条列违规")
     parser.add_argument("--max-report", type=int, default=200, help="最多逐条列出的违规数")
     return parser
 
@@ -470,15 +470,15 @@ def main(argv: list[str] | None = None) -> int:
             if len(issues) > args.max_report:
                 print(f"... 另有 {len(issues) - args.max_report} 条未列出(用 --max-report 调整)")
         if args.fix:
-            print(f"已修复 {fixed_total} 处,残留 {len(issues)} 处,扫描 {len(files)} 个文件")
+            print(f"已修复 {fixed_total} 处, 残留 {len(issues)} 处, 扫描 {len(files)} 个文件")
             if issues:
                 print("错误: 仍有全角标点未修复", file=sys.stderr)
         else:
-            print(f"违规 {len(issues)} 处,扫描 {len(files)} 个文件")
+            print(f"违规 {len(issues)} 处, 扫描 {len(files)} 个文件")
             if issues:
                 print(
                     "错误: 发现中文全角标点(规则见 AGENTS.md §9.1)."
-                    "可用 --fix 自动改写,或手工修正后重新提交.",
+                    "可用 --fix 自动改写, 或手工修正后重新提交.",
                     file=sys.stderr,
                 )
 

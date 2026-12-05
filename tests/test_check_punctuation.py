@@ -1,11 +1,11 @@
 """tools/check_punctuation.py 的自检.
 
-覆盖:码位映射的正确性与纯 ASCII 性,违规定位的行列号,1:1 替换与幂等性,
-例外字符的放行,文件级修复与二进制跳过,CLI 退出码与 JSON 输出,
+覆盖: 码位映射的正确性与纯 ASCII 性, 违规定位的行列号, 1:1 替换与幂等性,
+例外字符的放行, 文件级修复与二进制跳过, CLI 退出码与 JSON 输出,
 以及仓库当前状态本身是否干净.
 
-全部离线运行:样本写在临时目录里,不触碰总线和仓库内文件.
-夹具中的全角字符一律用 `chr()` 构造,否则本文件会违反它自己检查的规则.
+全部离线运行: 样本写在临时目录里, 不触碰总线和仓库内文件.
+夹具中的全角字符一律用 `chr()` 构造, 否则本文件会违反它自己检查的规则.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ MIDDLE_DOT = chr(0x00B7)
 
 
 def run_main(argv: list[str]) -> tuple[int, str, str]:
-    """跑一次 CLI,返回 (退出码, stdout, stderr)."""
+    """跑一次 CLI, 返回 (退出码, stdout, stderr)."""
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         code = main(argv)
@@ -138,7 +138,7 @@ class ScanTest(unittest.TestCase):
 
 
 class FixTest(unittest.TestCase):
-    """替换语义:替换标点,并按需补一个空格,幂等."""
+    """替换语义: 替换标点, 并按需补一个空格, 幂等."""
 
     def test_basic_substitution(self) -> None:
         fixed, count = fix_text("a" + COMMA + "b" + FULL_STOP + "c" + COLON)
@@ -216,7 +216,7 @@ class FixTest(unittest.TestCase):
 
 
 class FileTest(unittest.TestCase):
-    """文件级行为:写回,保留换行,跳过二进制."""
+    """文件级行为: 写回, 保留换行, 跳过二进制."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

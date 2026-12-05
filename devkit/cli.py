@@ -1192,35 +1192,53 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help="显示耗时等细节")
 
     def option_group(*, hidden: bool) -> argparse.ArgumentParser:
-        """连接与解锁选项. `hidden=True` 时挂在主解析器上但不出现在 `--help`,
-        让顶层帮助只列子命令; 具体选项在 `<子命令> --help` 里看."""
+        """连接, 模式与解锁选项. `hidden=True` 时挂在主解析器上但不出现在 `--help`,
+        让顶层帮助只列子命令; 具体选项在 `<子命令> --help` 的分组里看."""
         h = argparse.SUPPRESS if hidden else None
         group = argparse.ArgumentParser(add_help=False)
-        add = group.add_argument
-        add("--id", dest="drive_id", type=_int_auto, default=argparse.SUPPRESS,
-            help=h or "电驱 CAN ID(默认 0x201; ID 未知时用 discover)")
-        add("--host-id", dest="host_id", type=_int_auto, default=argparse.SUPPRESS,
-            help=h or "应答仲裁 ID; 默认从配置项 0x13 自动读取")
-        add("--bitrate", type=_bitrate, default=argparse.SUPPRESS, help=h or "波特率 1M / 500k / 1000000(默认 1M)")
-        add("--channel", default=argparse.SUPPRESS, help=h or "适配器通道(默认 PCAN_USBBUS1)")
-        add("--interface", default=argparse.SUPPRESS, help=h or "python-can 后端(默认 pcan)")
-        add("--timeout", type=float, default=argparse.SUPPRESS, help=h or "单次应答超时秒数(默认 0.25)")
-        add("--retries", type=int, default=argparse.SUPPRESS, help=h or "重试次数(默认 2)")
-        add("--dry-run", action="store_true", default=argparse.SUPPRESS,
-            help=h or "只打印计划帧, 不打开总线, 不发送任何帧")
-        add("--sim", action="store_true", default=argparse.SUPPRESS, help=h or "用内置模拟电驱代替硬件")
-        add("--run", action="store_true", default=argparse.SUPPRESS, help=h or "解锁运动级: 启动/速度/位置/力矩")
-        add("-y", "--yes", action="store_true", default=argparse.SUPPRESS,
-            help=h or "解锁写入级; 与 --confirm 一起解锁破坏性级")
-        add("--confirm", default=argparse.SUPPRESS, metavar="口令", help=h or "破坏性操作的确认口令")
-        add("--countdown", type=float, default=argparse.SUPPRESS, metavar="秒",
-            help=h or "使能前倒计时(默认 3, 0 为跳过)")
-        add("--hz", type=float, default=argparse.SUPPRESS, help=h or "监视/监视频率(默认 20)")
-        add("--max-rpm", type=float, default=argparse.SUPPRESS, help=h or "转速上限(硬上限 500)")
-        add("--max-torque", type=float, default=argparse.SUPPRESS, help=h or "力矩上限 N·m(硬上限 2)")
-        add("--max-seconds", type=float, default=argparse.SUPPRESS, help=h or "单次指令时长上限(硬上限 120)")
-        add("--max-move", type=float, default=argparse.SUPPRESS, help=h or "单次位置步长上限 rad")
-        add("--max-temp", type=float, default=argparse.SUPPRESS, help=h or "温度跳闸点 C(硬上限 70)")
+
+        def section(title: str, *specs: tuple) -> None:
+            if hidden:
+                sec = group
+            else:
+                sec = group.add_argument_group(title)
+            for args, kw, text in specs:
+                kw = dict(kw)
+                kw["help"] = h or text
+                kw.setdefault("default", argparse.SUPPRESS)
+                sec.add_argument(*args, **kw)
+
+        section(
+            "连接",
+            (("--id",), {"dest": "drive_id", "type": _int_auto}, "电驱 CAN ID(默认 0x201; ID 未知时用 discover)"),
+            (("--host-id",), {"dest": "host_id", "type": _int_auto}, "应答仲裁 ID; 默认从配置项 0x13 自动读取"),
+            (("--bitrate",), {"type": _bitrate}, "波特率 1M / 500k / 1000000(默认 1M)"),
+            (("--channel",), {}, "适配器通道(默认 PCAN_USBBUS1)"),
+            (("--interface",), {}, "python-can 后端(默认 pcan)"),
+            (("--timeout",), {"type": float}, "单次应答超时秒数(默认 0.25)"),
+            (("--retries",), {"type": int}, "重试次数(默认 2)"),
+        )
+        section(
+            "模式",
+            (("--dry-run",), {"action": "store_true"}, "只打印计划帧, 不打开总线, 不发送任何帧"),
+            (("--sim",), {"action": "store_true"}, "用内置模拟电驱代替硬件"),
+        )
+        section(
+            "解锁(只是防误操作开关, 不代替授权)",
+            (("--run",), {"action": "store_true"}, "解锁运动级: 启动/速度/位置/力矩"),
+            (("-y", "--yes"), {"action": "store_true"}, "解锁写入级; 与 --confirm 一起解锁破坏性级"),
+            (("--confirm",), {"metavar": "口令"}, "破坏性操作的确认口令(RESET / CALIBRATE / UPGRADE / RELINK / ZERO)"),
+        )
+        section(
+            "运动参数",
+            (("--countdown",), {"type": float, "metavar": "秒"}, "使能前倒计时(默认 3, 0 为跳过)"),
+            (("--hz",), {"type": float}, "监视/监视频率(默认 20)"),
+            (("--max-rpm",), {"type": float}, "转速上限(硬上限 500)"),
+            (("--max-torque",), {"type": float}, "力矩上限 N·m(硬上限 2)"),
+            (("--max-seconds",), {"type": float}, "单次指令时长上限(硬上限 120)"),
+            (("--max-move",), {"type": float}, "单次位置步长上限 rad(硬上限 100 pi)"),
+            (("--max-temp",), {"type": float}, "温度跳闸点 C(硬上限 70)"),
+        )
         return group
 
     options = option_group(hidden=False)

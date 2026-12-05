@@ -1,149 +1,150 @@
-# devkit - GIM4310 只读通信工具
+# devkit - GIM4310 电驱通信与控制工具
 
-基于 `docs/01-GIM接口协议手册-rev2.2.md` 的 SteadyWin GIM 原生协议实现.
-**默认只读, 默认 dry-run**: 可以查版本, 查异常, 读配置/参数/指标, 定位电驱 CAN ID, 但没有任何手段让电机转起来.
+基于 `docs/01-GIM接口协议手册-rev2.2.md` 的 SteadyWin GIM 原生协议实现. 覆盖协议全部命令字: 只读查询, 运动(速度/位置/力矩), 配置与参数写入, 校准与升级. **所有驱动电机的流程都走本工具**, 不手拼控制帧.
 
-只读链路已在实机验证(本机 `0x201` / 1 Mbps / GIM, 读回值见 `docs/06-实测参数快照.md`). 全部采集过程未使能, 未写配置.
+默认连接参数即本机实测值(`0x201` / 应答 `0x202` / 1 Mbps / `PCAN_USBBUS1` / GIM), 常用功能不需要任何连接参数.
 
-## 1. 能力边界
+## 1. 三句话的安全模型
 
-| 允许 | 禁止(代码层无通道) |
-|---|---|
-| `B1` 获取版本 | `0x91` 启动 / `0x92` 停止 / `0x93` 力矩 / `0x94` 速度 / `0x95` 位置 / `0x97` 中止 |
-| `B2` 获取异常 | `0x81` 重置配置 / `0x82` 刷新配置 / `0x83` 修改配置项 |
-| `84` 获取配置项 | `0xA1` 修改参数项 |
-| `A2` 获取参数项 | `0xB3` 消除异常 / `0xB5` 校准 / `0xC1` 进入升级模式 |
-| `B4` 获取指标项 | 白名单与探针帧以外的任何帧 |
-| `discover`: 4 个零力矩探针帧按 ID 段扫描 | |
+1. **只读命令默认真正发送**: `status`, `fault`, `indicator` 等直接出结果. 不想上总线就加 `--dry-run`(只打印计划帧)或 `--sim`(用模拟电驱).
+2. **运动要 `--run`, 写入要 `--yes`, 破坏性要 `--yes --confirm <口令>`**: 这些开关只防误操作, **不代替授权**. 是否可以让电机动, 由用户在当前会话决定.
+3. **实机定案: 只有 `0x92` 能停车**(`docs/06` §6.2). Duration 到期不停车, `0x97` 中止也不停车. 运动命令因此固定走执行器: 倒计时 -> 前置检查 -> 速度 0 覆盖残留指令 -> 启动 -> 速度 0 保持 -> 指令 -> 监视跳闸 -> 停止 -> 核对轴静止, 停止帧写在 `finally`.
 
-控制帧的**编码函数**保留在 `devkit/frames.py`, 只用于核对字节布局与量纲, 不接传输层.
+> 运行前确认手边能切断电驱供电. 上位机进程被强杀时没有人发停止帧; 总线断开时电驱是否自停**尚未实测**, 不得假设会停.
 
-## 2. 无硬件快速开始
+## 2. 不接硬件
 
 ```bash
-python devkit.py sim --full                 # 对内置模拟电驱跑一次完整体检
-python devkit.py plan torque --nm 0.1 --duration 200
-python devkit.py decode --hex "93 00 28 80 00 80 00 80" --kt 0.066 --gear 10
-python -m unittest discover -s tests -v     # 离线测试
+python devkit.py status --sim                                   # 模拟电驱上的完整体检
+python devkit.py spin --rpm 30 --seconds 2 --sim --run --countdown 0   # 在模拟器上演练一次运行
+python devkit.py spin --rpm 30 --seconds 2 --dry-run             # 只打印将发送的帧, 不开总线
+python devkit.py plan torque --nm 0.1 --duration 200             # 离线编码一帧
+python devkit.py decode --kind feedback --hex "94 00 20 B6 BE 83 B8 01" --kt 0.066 --gear 10
+python devkit.py safety                                         # 风险分级, 解锁开关, 硬上限, 口令
+python -m unittest discover -s tests                            # 离线测试(适配器被强制禁用)
 ```
 
-`sim` 使用 `devkit/simulator.py` 的 `MockGimDrive`, 全部数值为占位值, 不是实机参数.
+`--sim` 使用 `devkit/simulator.py` 的 `MockGimDrive`, 数值为占位值, 但复现实机已定案的行为(残留指令回放, 启动闭锁期, Duration 不停车, 异常态不应答, MIT 模式). 测试模块导入时置位 `GIM_DEVKIT_NO_HARDWARE`, 此时 `CanTransport.open()` 一律拒绝.
 
 ## 3. 接实机
 
-本机连接参数: 电驱 CAN ID `0x201`, 应答仲裁 ID `0x202`(上位机 ID), 1 Mbps, GIM 模式.
-
 ```bash
-python devkit.py ports                                              # 只枚举后端, 不开总线
-python devkit.py fault     --id 0x201 --host-id 0x202 --bitrate 1M           # dry-run: 只打印计划帧
-python devkit.py fault     --id 0x201 --host-id 0x202 --bitrate 1M --send    # 真正发送 B2
-python devkit.py snapshot  --id 0x201 --host-id 0x202 --bitrate 1M --send    # 按 AGENTS §7 顺序只读体检
+python devkit.py status                 # 协议闸门 -> 异常 -> 版本 -> 安全配置 -> 机型参数 -> 指标
+python devkit.py fault                  # 只读异常; 异常态下仍可用
+python devkit.py monitor --hz 10        # 连续看转速/角度/温度/Iq, Ctrl-C 结束
+python devkit.py config get gear        # 别名读配置项(0x11 减速比)
+python devkit.py config dump            # 全部配置项
+python devkit.py indicator 0x09 0x14    # 指定指标项
 ```
 
-- `--send` 是唯一的发帧开关; 不加它连适配器都不会打开.
-- `snapshot` 首帧固定为 `B2`; 读回异常非 0 时立即中止, 不再发后续帧.
-- 其它只读子命令在 `--send` 下也会先插一帧 `B2` 做异常闸门.
-- 默认通道 `PCAN_USBBUS1`, 后端 `pcan`(本机 PCAN-USB, `device_type=5`).
-- 电驱用上位机 ID(`0x13` = `0x202`)作应答仲裁 ID, 客户端按该 ID 过滤应答, 因此**必须传 `--host-id 0x202`**.
-
-更换电驱后 ID 未知时, 用零力矩探针扫描(需用户授权):
+更换电驱后 ID 未知时(需用户授权, 只发两种协议下都零力矩的探针):
 
 ```bash
-python devkit.py discover --bitrate 1M --send              # 默认扫 1-127,128-1023
+python devkit.py discover --dry-run     # 先看扫描计划
+python devkit.py discover               # 默认扫 1-127,128-1023
 ```
 
-扫描帧帧尾带 `08 00`, 在 GIM/MIT 两种解析下都不产生力矩, 原理见 `docs/05`. 本机 ID `0x201` 在 128~1023 段内, 只扫 0~127 找不到.
+## 4. 运动(需 `--run`)
 
-## 4. 子命令
+```bash
+python devkit.py spin --rpm 10 --seconds 1 --run          # 速度模式, 默认倒计时 3 s
+python devkit.py jog --deg 30 --run                       # 相对当前位置转 30 度(位置模式, 巡航 30 RPM)
+python devkit.py move --rad 1.5 --run                     # 到绝对位置(多圈, rad)
+python devkit.py torque --nm 0.1 --seconds 0.2 --run      # 力矩脉冲; 空载时轴会加速
+python devkit.py stop                                     # 任何时候都能发, 不需要解锁
+```
 
-| 命令 | 作用 | 是否可能发帧 |
+- 默认限值: 转速 ≤ 300 RPM, 力矩 ≤ 1 N·m, 时长 ≤ 30 s, 位置步长 ≤ 4π rad, 温度 < 60 °C. `--max-rpm` 等只能在硬上限(500 RPM / 2 N·m / 120 s / 100π rad / 70 °C)以内调整, 超过硬上限的值被夹到上限.
+- 监视频率默认 20 Hz; 超速(目标 × 1.5 或目标 + 15 RPM 取大者), 过温, 电驱报异常或指标读取失败都会跳闸并停止.
+- 前置检查不通过(异常码非 0, 轴已在转动 > 5 RPM, 超限)时根本不使能.
+- 启动后约 0.3~0.4 s 内再次启动会被电驱拒绝(RES=1), 执行器自动按 0.5 s 间隔重试.
+
+## 5. 写入与维护
+
+| 命令 | 解锁 | 说明 |
 |---|---|---|
-| `ports` | 枚举 CAN 后端与通道 | 否 |
-| `list config\|param\|indicator\|fault\|commands` | 查编号表 | 否 |
-| `safety` | 打印白名单与被禁命令 | 否 |
-| `version` / `fault` | `B1` / `B2` | 仅 `--send` |
-| `config --item/--all --type 0\|1` | `84` | 仅 `--send` |
-| `param --item/--all` | `A2` | 仅 `--send` |
-| `indicator --item 0x00,0x13,0x14` | `B4` | 仅 `--send` |
-| `snapshot [--full]` | 只读体检 | 仅 `--send` |
-| `discover [--range 1-127,128-1023]` | 零力矩探针扫描, 定位电驱 ID 并回读关键配置项 | 仅 `--send` |
-| `plan torque\|speed\|position\|start\|calibrate\|upgrade` | 离线编码控制帧 | 否 |
-| `decode --hex ...` | 离线解码应答/反馈 | 否 |
-| `sim [--fault 0x02]` | 模拟器自检 | 模拟链路 |
+| `config set <项> <值>` | `--yes` | 一般配置项; 回读校验. 改电驱 ID 后先按新 ID 回读 |
+| `config set id/bitrate/protocol/zero ...` | `--yes --confirm RELINK` / `ZERO` | 改链路参数可能直接失联, 改零点使多圈位置失效 |
+| `config refresh` | `--yes` | `0x82`, 使配置生效 |
+| `param set <ID> <值>` | `--yes` | 控制环增益 |
+| `clear` | `--yes` | 消除异常; 先定位根因 |
+| `config reset` | `--yes --confirm RESET` | 全部配置回默认, **可能失联** |
+| `calibrate` | `--yes --confirm CALIBRATE` | 校准中电机自行转动 |
+| `upgrade` | `--yes --confirm UPGRADE` | 进入刷机态, 不再回复, 需重新上电 |
+| `raw --hex "..."` | 按命令字分级 | 发任意 8 字节帧; 未知命令字拒绝 |
 
-全局: `--json`(JSON 输出, 元信息走 stderr), `--show-frames`, `--verbose`.
-退出码: `0` 成功, `1` 协议/应答/异常态, `2` 参数错误, `3` 传输层失败, `4` 安全拒绝.
+## 6. 子命令总表
 
-## 5. 安全实现: 三道闸门
+| 类别 | 子命令 |
+|---|---|
+| 离线 | `ports` `list config\|param\|indicator\|fault\|commands` `safety` `plan` `decode` |
+| 只读(默认发送) | `status` `version` `fault` `indicator` `monitor` `config get\|dump` `param get\|dump` `discover` |
+| 安全帧 | `stop` `abort`(实机不能停车) |
+| 运动 | `spin` `move` `jog` `torque` |
+| 写入 | `config set\|refresh\|reset` `param set` `clear` `calibrate` `upgrade` `raw` |
 
-1. **CLI**: 控制类命令没有子命令入口; `plan` 只打印字节并输出"拒绝发送"结论; 未加 `--send` 时不构造 `CanTransport`.
-2. **传输层**: `GuardedTransport.send()` 在调用内层适配器之前执行 `safety.assert_read_only()`, 非白名单命令抛 `SafetyViolation`, 帧不可能到达总线; `CanTransport.send()` 内再校验一次, 绕过客户端直接调用也发不出控制帧. `discover` 的探针按**整帧字节**白名单放行, 且要求 MIT 解析下零力矩. 没有环境变量或参数可以关闭它.
-3. **客户端**: `GimClient` 只有 5 个 `read_*` 方法与 `snapshot()`, 不存在力矩/速度/位置/启停方法.
+全局: `--json`(stdout 只有 JSON, 元信息走 stderr), `--show-frames`, `-v`. 连接与解锁选项对子命令隐藏, 用 `python devkit.py <子命令> -h` 看常用参数, `python devkit.py -h` 看全部.
 
-## 6. 代码结构
+退出码: `0` 成功 · `1` 协议/应答失败 · `2` 参数错误 · `3` 传输层失败 · `4` 安全拒绝(缺 `--run` / `--yes` / 口令) · `5` 运行跳闸 · `130` Ctrl-C.
+
+## 7. 代码结构
 
 | 文件 | 职责 |
 |---|---|
-| `devkit.py` | 入口, `python devkit.py <子命令>` |
+| `devkit.py` | 入口 |
 | `devkit/frames.py` | 帧编解码; 量化公式唯一实现处(AGENTS §9) |
 | `devkit/models.py` | 编号注册表(表 7/8/9/10), 量程常数, 数据类 |
-| `devkit/safety.py` | 只读白名单, 探针整帧白名单与拒绝理由 |
-| `devkit/transport.py` | `Transport` 抽象, `GuardedTransport`, `CanTransport` |
-| `devkit/client.py` | 只读客户端, 超时重试, 异常闸门, `snapshot` |
+| `devkit/safety.py` | 风险分级, 探针白名单, MIT 零力矩尾, 限值与硬上限 |
+| `devkit/transport.py` | `Transport` 抽象, `GuardedTransport`(按等级放行), `CanTransport` |
+| `devkit/client.py` | 客户端: 协议闸门, 自动应答 ID 与机型参数, 只读/控制/写入 API, 超时重试 |
+| `devkit/motion.py` | 运动执行器 `MotionRunner`: 规划, 前置检查, 监视跳闸, 兜底停止 |
 | `devkit/discovery.py` | 零力矩探针, ID 段扫描, 命中后回读 |
-| `devkit/simulator.py` | `MockGimDrive` + `SimulatedTransport` |
+| `devkit/simulator.py` | `MockGimDrive` + `SimulatedTransport`, 复现实机行为 |
 | `devkit/cli.py` | argparse 子命令与输出 |
-| `tests/test_devkit.py` | 帧布局, 安全闸门, 反馈解码, 模拟器闭环, CLI 冒烟 |
-| `tests/test_discovery.py` | 探针零力矩自检, ID 段解析, 扫描与回读 |
-| `tools/check_punctuation.py` | 标点检查与改写(AGENTS §9.1), 供提交钩子调用 |
-| `tests/test_check_punctuation.py` | 检查器自检 |
-| `.githooks/pre-commit` | 提交前拦截全角标点 |
+| `tests/` | 帧布局, 安全闸门, 协议闸门, 控制 API, 运动执行器, 设备发现, CLI 冒烟 |
 
-## 7. 实现中已规避的协议坑
+库用法:
 
-- **RES 字节位置随命令不同**(`0x84` 在 BYTE3, `0xA2`/`0xB4` 在 BYTE2, `0xB1`/`0xB2` 在 BYTE1), 已在 `RES_INDEX` 集中定义.
-- **`0xB2` 应答只有前 3 字节有效**: BYTE3..7 是上一条应答的缓冲残留, `decode_fault_reply` 只取 BYTE2.
-- **应答仲裁 ID 是上位机 ID**(`0x13`), 与目标 ID 不同; 客户端用 `--host-id` 指定.
-- **两套位置编码不可互换**: 配置项 `0x14/0x15` 是 16 位全周映射 `pos*2π/65536`; 运行反馈是 25 rad 跨度 `pos*25/65535-12.5`.
-- **力矩反馈必须带机型参数**: `A = 225 × Kt × GR`, 未提供 Kt/GR 时只给码值, 不给 N·m(AGENTS §2.3-4).
-- **速度单位矛盾**: `0x94` 入参 RPM, 反馈公式标注 rad/s 且 12 位仅覆盖约 ±621 RPM; 高速闭环应改用指标项 `0x14`.
-- **指标项有效编号只有 `0x00`~`0x15`**, 其余回 `RES = 0x03`.
-- **`0xB5` 应答首字节**印为 `0xB4`, 应答匹配同时容忍两值.
-- **版本号编码**手册未定义, 只按 32 位无符号整数呈现, 不猜点分格式.
+```python
+from devkit import GimClient, Risk
+from devkit.transport import CanTransport
 
-## 8. 已知限制
+with CanTransport().open() as link:
+    with GimClient(link, permission=Risk.MOTION) as motor:
+        motor.connect()            # 协议闸门: 确认 GIM 模式, 自动读应答 ID 与机型参数
+        motor.ensure_no_fault()
+        motor.start()
+        try:
+            motor.speed(30, 1000)  # 30 RPM, Duration 1000 ms
+        finally:
+            motor.stop()           # 唯一能停车的帧; 必须放在 finally
+```
 
-- MIT 协议(`0x1C=1`)未实现, 本工具只处理 GIM 原生协议.
-- 控制帧(`0x93/0x94/0x95`)的反馈解码尚未在实机验证(全程未使能); 16 位位置的高/低字节顺序按 AGENTS §4.4(`BYTE3` 为高字节)解包, 首测需核对一次.
-- 指标 `0xB4/0x00` 母线电压的读数含义未定案(`docs/06` §6), 工具原样呈现, 不做解释.
-- `ports` 会触发 python-can 探测所有后端, stderr 会出现一串"某后端不可用"的提示, 不影响 pcan.
-- PCAN 状态字不反映总线错误(ACK 与否无法由软件判定), 无应答时按 `docs/03` 排查.
-- 电驱处于异常态时对它发任何帧都可能得不到应答, 这是固件行为, 不是工具缺陷.
+## 8. 实机已定案的行为(细节与原始帧见 `docs/06` §5, §6.2)
 
-## 9. 相关文档
+- **反馈位置低字节在前**: `pos_int = BYTE4 << 8 \| BYTE3`, 与手册 §3.2.7 的公式相反; 速度与力矩位域与手册一致.
+- **残留指令回放**: 电驱保存最后一条控制指令, 使能瞬间执行; 未使能时控制帧照样回 RES=0. 执行器在启动前先发速度 0 覆盖.
+- **启动闭锁**: 停止后约 0.3~0.4 s 内 `0x91` 回 RES=1.
+- **只有 `0x92` 能停车**: Duration 到期与 `0x97` 中止都不停.
+- **版本号在 BYTE4..7**: 本机 `0x00000021`; BYTE2 是缓冲残留.
+- **MIT 零力矩尾 `08 00`**: `B2` 与 `92` 带此尾在 GIM 模式下被正常接受, 协议未确认时客户端只发这种帧.
+- **12 位速度反馈是输出轴 rad/s**: 运动中反馈 1.889 rad/s 对指标 18.28 RPM, 一致.
 
-- `AGENTS.md` - 工程红线, 环境事实, 协议速查, 文档缺陷, 联机顺序
-- `docs/01-GIM接口协议手册-rev2.2.md` - GIM 协议全文
-- `docs/02-MIT协议手册-rev1.4.md` - MIT 协议全文(本工具未使用)
-- `docs/03-物理层复核清单.md` - 无应答时的现场排查
-- `docs/05-无上位机ID定位方案.md` - `discover` 的原理与判读
-- `docs/06-实测参数快照.md` - 本机实测参数
+## 9. 已知限制与待确认
+
+- 总线断开或长时间无 CAN 帧时电驱是否自停: **未实测**. 实测前运行时手边必须能断电.
+- MIT 模式(`0x1C=1`)只做到识别并拒绝发送, 不提供 MIT 控制; MIT 应答的字节序未实测.
+- 指标 `0xB4/0x00` 母线电压读数不可信(`docs/06` §6), 工具原样呈现, 不用于保护判断.
+- 母线真实电压未知, **禁止带载运行与长时间高速使能**.
+- PCAN 状态字不反映总线错误, 无应答时按 `docs/03` 排查.
 
 ## 10. 标点检查
 
-规则见 `AGENTS.md` §9.1: 回复, 代码, 注释, 文档统一用英文半角标点, `,` `.` `;` `:` `?` `!` 后按需补一个空格.
+规则见 `AGENTS.md` §9.1: 回复, 代码, 注释, 文档统一用英文半角标点.
 
 ```bash
 python tools/check_punctuation.py --all          # 全仓库, 违规时退出码 1
 python tools/check_punctuation.py --staged       # 只查 git 暂存区
 python tools/check_punctuation.py --all --fix    # 自动改写: 替换标点 + 补空格
-python tools/check_punctuation.py --table        # 打印映射表与例外字符
+git config core.hooksPath .githooks              # 启用提交拦截(新克隆执行一次)
 ```
-
-提交时由 `.githooks/pre-commit` 自动检查暂存文件, 违规即拒绝提交. 钩子靠 `core.hooksPath` 生效, 新克隆需执行一次:
-
-```bash
-git config core.hooksPath .githooks
-```
-
-检查器不做全仓库扫描, 只看本次提交涉及的文件; 需要一次性体检时用 `--all`.

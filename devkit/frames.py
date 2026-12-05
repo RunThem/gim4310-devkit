@@ -317,10 +317,15 @@ def decode_indicator_value(frame: bytes) -> float:
 def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
     """解包 0x93/0x94/0x95 应答: RES, Temp, Pos0, Pos1, ST0, ST1, ST2.
 
-    位域拼装见 [GIM §3.2.7] 与 AGENTS §4.4:
-        pos_int    = Pos0 << 8 | Pos1
+    位域拼装(速度/力矩见 [GIM §3.2.7]; 位置按实机):
+        pos_int    = Pos1 << 8 | Pos0        (BYTE3 低字节在前)
         speed_int  = ST0 << 4 | ST1[7:4]
         torque_int = ST1[3:0] << 8 | ST2
+
+    位置字节序与手册公式相反, 已实机定案(docs/06 §5): 静止与运动两处采样, 按"低字节在前"
+    解出的位置与同一时刻指标 `0x13` 相差不超过 9 个 LSB(0.003 rad, 读数间隔内轴仍在转动),
+    按手册公式则分别相差 11.97 rad 与 0.78 rad.
+    速度与力矩位域按手册公式与指标 `0x14` 一致(运动中 18.04 对 18.28 RPM), 高低位对调则不符.
     """
     data = check_frame(frame)
     if data[0] not in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):
@@ -328,9 +333,7 @@ def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
 
     res = data[1]
     temp_c = data[2]
-    # 高低字节顺序存疑: [GIM 表 2] 称整帧字节序为 LSB, 但 §3.2.7 未明确 Pos0~Pos1 的
-    # 高低位归属. 本实现遵循 AGENTS §4.4 的约定(BYTE3 为高字节),**待实机核对一次**.
-    pos_int = (data[3] << 8) | data[4]
+    pos_int = (data[4] << 8) | data[3]
     st0, st1, st2 = data[5], data[6], data[7]
     speed_int = (st0 << 4) | (st1 >> 4)
     torque_int = ((st1 & 0x0F) << 8) | st2

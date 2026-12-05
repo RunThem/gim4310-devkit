@@ -159,6 +159,9 @@ class MockGimDrive:
     _cruise_rad_s: float = field(default=1.0, repr=False)
     _clock: float = field(default_factory=time.monotonic, repr=False)
     _heat: float = field(default=0.0, repr=False)
+    restart_lockout_s: float = 0.35   # 停止后拒绝重启的时间窗(实机 0.3~0.4 s)
+    _stopped_at: float | None = field(default=None, repr=False)
+    _pending: tuple | None = field(default=None, repr=False)  # 未使能时保存的控制指令
 
     # --- 派生状态 ---------------------------------------------------------
     @property
@@ -261,9 +264,10 @@ class MockGimDrive:
         speed_int = int(_clamp(round((self.omega_rad_s - SPEED_MIN_RAD_S) / SPEED_SPAN_RAD_S * 4095.0), 0, 4095))
         full = self.torque_full_scale_nm
         torque_int = int(_clamp(round((self.torque_nm / full + 1.0) * 2047.5), 0, 4095))
+        # 位置低字节在前(实机定案, 见 frames.decode_feedback); 速度/力矩按手册位域
         return bytes([
             command, 0x00, int(self.temp_c),
-            pos_int >> 8, pos_int & 0xFF,
+            pos_int & 0xFF, pos_int >> 8,
             speed_int >> 4,
             ((speed_int & 0x0F) << 4) | (torque_int >> 8),
             torque_int & 0xFF,
@@ -337,10 +341,21 @@ class MockGimDrive:
         if cmd in (CMD_START, CMD_STOP, CMD_ABORT):
             self.control_log.append(cmd)
             if cmd == CMD_START:
+                now = time.monotonic()
+                if (
+                    not self.enabled
+                    and self._stopped_at is not None
+                    and now - self._stopped_at < self.restart_lockout_s
+                ):
+                    return bytes([cmd, 0x01, 0, 0, 0, 0, 0, 0])  # 停止后短暂拒绝重启(实机 RES=1)
                 self.enabled = True
                 self.rest()
+                if self._pending is not None:
+                    # 与实机一致: 使能瞬间执行使能前保存的最后一条控制指令
+                    self._command(*self._pending)
             elif cmd == CMD_STOP:
                 self.enabled = False
+                self._stopped_at = time.monotonic()
                 self.rest()
             else:
                 self.rest()
@@ -348,10 +363,12 @@ class MockGimDrive:
 
         if cmd in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):
             self.control_log.append(cmd)
-            if not self.enabled:
-                return bytes([cmd, 0x01, 0, 0, 0, 0, 0, 0])  # 未启动: RES = 失败
             value = struct.unpack("<f", data[1:5])[0]
             duration_s = (data[5] | (data[6] << 8) | (data[7] << 16)) / 1000.0
+            if not self.enabled:
+                # 与实机一致: 未使能时照样回 RES=0, 指令被保存, 不产生运动
+                self._pending = ({CMD_TORQUE: "torque", CMD_SPEED: "speed", CMD_POSITION: "position"}[cmd], value, duration_s)
+                return self.feedback(cmd)
             self._command({CMD_TORQUE: "torque", CMD_SPEED: "speed", CMD_POSITION: "position"}[cmd], value, duration_s)
             return self.feedback(cmd)
 

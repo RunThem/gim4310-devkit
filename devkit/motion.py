@@ -3,12 +3,16 @@
 真实世界里电机运转是危险动作, 所以 devkit 不提供"只发一帧 0x94"的捷径, 而是让每一条
 运动命令都走同一条路径(AGENTS §2.3):
 
-    倒计时 -> 前置检查 -> 0x91 启动 -> 0x94 速度 0 保持 -> 主指令 -> 监视 -> 0x92 停止 x2 -> 复检异常
+    倒计时 -> 前置检查 -> 0x94 速度 0(覆盖残留指令) -> 0x91 启动 -> 0x94 速度 0 保持
+            -> 主指令 -> 监视 -> 0x92 停止 x2 -> 复检异常
 
 其中:
 - 前置检查: 异常码为 0, 温度低于跳闸点, 输出轴静止, 目标在限值以内. 任一不满足则
   **根本不使能**, 异常直接上抛;
-- 主指令自带 Duration: 电驱侧到时自行结束, 是硬件级兜底;
+- 电驱会保存最后一条控制指令并在使能瞬间执行, 未使能时控制帧同样被接受并保存, 所以
+  启动**之前**先发速度 0 把残留指令覆盖掉(实机定案, docs/06 §6.2);
+- 停止后约 0.3~0.4 s 内启动帧回 RES=1, 启动带固定间隔的重试;
+- 主指令自带 Duration; 电驱侧到期是否自行停车尚未实机确认, 上位机不依赖它;
 - 监视: 按固定频率读 `0x14` 转速 / `0x13` 角度 / 温度 / `0x09` Iq, 超速, 过温或电驱报
   异常即跳闸;
 - 停止写在 `finally`: 无论正常结束, 跳闸, 异常还是 Ctrl-C, 只要尝试过使能就一定补发
@@ -24,7 +28,7 @@ from typing import Callable
 
 from . import frames
 from .client import GimClient
-from .errors import ConfigError, DevkitError, NoReplyError
+from .errors import ConfigError, DevkitError, NoReplyError, ResponseError
 from .models import (
     IND_BOARD_TEMP,
     IND_IQ,
@@ -71,8 +75,9 @@ class MotionPlan:
 
     def frame_list(self) -> list[tuple[str, bytes]]:
         """按发送顺序列出计划帧(停止帧在 finally, 必发)."""
-        out = [("前置-读异常", frames.encode_get_fault()), ("启动", frames.encode_start()),
-               ("速度 0 保持", frames.encode_speed_control(0.0, self.hold_ms))]
+        hold = frames.encode_speed_control(0.0, self.hold_ms)
+        out = [("前置-读异常", frames.encode_get_fault()), ("启动前覆盖残留指令", hold), ("启动", frames.encode_start()),
+               ("速度 0 保持", hold)]
         if self.preview:
             out.append(("主指令", self.preview))
         out += [("停止 x2", frames.encode_stop()), ("停止 x2", frames.encode_stop())]
@@ -96,6 +101,7 @@ class MotionReport:
     duration_s: float = 0.0
     trip_rpm: float = 0.0
     target: float | None = None
+    res_neutral: int | None = None
     res_start: int | None = None
     res_hold: int | None = None
     res_command: int | None = None
@@ -197,6 +203,8 @@ class MotionRunner:
         on_event: Event | None = None,
         grace_s: float = 0.4,
         settle_s: float = 0.35,
+        start_retries: int = 3,
+        restart_delay_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -208,6 +216,8 @@ class MotionRunner:
         self.countdown_s = max(0.0, float(countdown_s))
         self.grace_s = float(grace_s)
         self.settle_s = float(settle_s)
+        self.start_retries = max(0, int(start_retries))
+        self.restart_delay_s = float(restart_delay_s)
         self.clock = clock
         self.sleep = sleep
         self.on_event = on_event
@@ -338,9 +348,23 @@ class MotionRunner:
                 duration_s = plan.duration_ms / 1000.0
             report.target, report.duration_s, report.trip_rpm = target_rad, duration_s, trip_rpm
 
+            # 电驱会保存最后一条控制指令, 并在使能瞬间执行它; 未使能时控制帧同样被接受并保存
+            # (实机定案, docs/06 §6.2). 故启动前先把残留指令覆盖为速度 0, 否则上一轮的
+            # 目标会在启动帧与速度 0 保持帧之间的空档被执行.
+            report.res_neutral = client.speed(0.0, plan.hold_ms).res_code
+            self.emit("neutralize", res=report.res_neutral)
+
             armed = True  # 先置位再使能: 即使使能帧之后立刻被中断, finally 也会补发停止
-            report.res_start = client.start().res_code
+            report.res_start = self._start()
             self.emit("enable", res=report.res_start)
+            if report.res_start != 0:
+                # 未使能让开主指令: 未使能时控制帧照样回 RES=0, 不能拿它判断是否在动
+                raise ResponseError(
+                    f"0x91 启动被拒绝: RES = 0x{report.res_start:02X}(已重试 {self.start_retries} 次). "
+                    "电驱可能仍在停止后的启动闭锁期(实机约 0.3~0.4 s), 或处于异常态",
+                    report.res_start,
+                    frames.encode_start(),
+                )
             report.res_hold = client.speed(0.0, plan.hold_ms).res_code
             self.emit("hold", res=report.res_hold)
 
@@ -367,6 +391,22 @@ class MotionRunner:
                 report.executed = True
                 self._safe_stop(report)
         return report
+
+    def _start(self) -> int:
+        """`0x91` 启动, RES=1 时按固定间隔重试.
+
+        实机在停止后约 0.3~0.4 s 内拒绝再次启动(RES=1, docs/06 §6.2); 连续两次运行之间
+        没有间隔时第一个启动帧会失败. 重试耗尽仍失败则原样返回 RES, 由调用方按失败处理.
+        """
+        client = self.client
+        res = client.start().res_code
+        attempt = 0
+        while res != 0 and attempt < self.start_retries:
+            attempt += 1
+            self.emit("enable_retry", res=res, attempt=attempt, delay_s=self.restart_delay_s)
+            self.sleep(self.restart_delay_s)
+            res = client.start().res_code
+        return res
 
     def _countdown(self) -> None:
         remaining = self.countdown_s

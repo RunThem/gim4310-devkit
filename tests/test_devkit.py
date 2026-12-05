@@ -214,8 +214,9 @@ class FeedbackDecodeTest(unittest.TestCase):
 
         self.assertEqual(feedback.res_code, 0x00)
         self.assertEqual(feedback.temp_c, 0x28)
-        self.assertEqual(feedback.pos_int, 0x8000)
-        self.assertAlmostEqual(feedback.pos_rad, 0.00019, places=3)
+        # 手册示例把位置中点写成 `80 00`(按其公式 = 0x8000); 实机为低字节在前, 故解出 0x0080
+        self.assertEqual(feedback.pos_int, 0x0080)
+        self.assertAlmostEqual(feedback.pos_rad, 128 * 25 / 65535 - 12.5, places=6)
         self.assertEqual(feedback.speed_int, 2056)
         self.assertAlmostEqual(feedback.speed_rad_s, 0.2698, places=3)
         self.assertEqual(feedback.torque_int, 128)
@@ -231,6 +232,22 @@ class FeedbackDecodeTest(unittest.TestCase):
         high = frames.decode_feedback(bytes.fromhex("93 00 00 FF FF 00 00 00".replace(" ", "")))
         self.assertAlmostEqual(low.pos_rad, -12.5, places=6)
         self.assertAlmostEqual(high.pos_rad, 12.5, places=4)
+
+    def test_real_frames_position_is_low_byte_first(self):
+        """实机采样(docs/06 §5): 位置按手册公式解出 -6.4727 / +5.3462 rad, 与指标 0x13
+        (5.4932 / 6.1278 rad)不符; 低字节在前则为 5.4923 / 6.1244 rad."""
+        still = frames.decode_feedback(bytes.fromhex("94 00 20 3D B8 7F F7 FF"))
+        self.assertEqual(still.temp_c, 32)
+        self.assertEqual(still.pos_int, 0xB83D)
+        self.assertAlmostEqual(still.pos_rad, 5.4923, places=4)
+        self.assertAlmostEqual(still.speed_rad_s, -0.016, places=3)
+        self.assertEqual(still.torque_int, 0x7FF)
+
+        moving = frames.decode_feedback(bytes.fromhex("94 00 20 B6 BE 83 B8 01"))
+        self.assertEqual(moving.pos_int, 0xBEB6)
+        self.assertAlmostEqual(moving.pos_rad, 6.1244, places=4)
+        self.assertAlmostEqual(moving.speed_rad_s * 60 / (2 * math.pi), 18.04, places=2)
+        self.assertEqual(moving.torque_int, 0x801)
 
     def test_reject_non_control_frame(self):
         with self.assertRaises(Exception):
@@ -443,9 +460,14 @@ class ControlApiTest(unittest.TestCase):
         client = self._client(drive, Risk.MOTION)
         client.connect()
 
-        with self.assertRaises(ResponseError):
-            client.speed(30, 300)  # 未启动: RES = 0x01
+        # 未使能时速度帧照样 RES=0, 但被保存而不执行(实机行为)
+        pending = client.speed(30, 300)
+        self.assertEqual(pending.res_code, 0)
+        drive._advance(time.monotonic() + 0.2)
+        self.assertEqual(drive.rpm, 0.0)
         self.assertTrue(client.start().ok)
+        drive._advance(time.monotonic() + 0.2)  # 使能瞬间执行保存的 30 RPM
+        self.assertAlmostEqual(drive.rpm, 30.0, delta=2.0)
         feedback = client.speed(30, 300)
         self.assertEqual(feedback.res_code, 0)
         self.assertEqual(feedback.command, frames.CMD_SPEED)

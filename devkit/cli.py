@@ -1088,6 +1088,10 @@ def _make_printer(args):
     def printer(kind: str, payload: dict) -> None:
         if kind == "countdown":
             say(f"  倒计时 {payload['seconds']} s(Ctrl-C 取消)...")
+        elif kind == "neutralize":
+            say(f"  0x94 速度 0 覆盖残留指令: RES = 0x{payload['res']:02X}")
+        elif kind == "enable_retry":
+            say(f"  0x91 启动 RES = 0x{payload['res']:02X}, {payload['delay_s']:g} s 后重试({payload['attempt']})")
         elif kind == "enable":
             say(f"  0x91 启动: RES = 0x{payload['res']:02X}")
         elif kind == "hold":

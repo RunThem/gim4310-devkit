@@ -1,8 +1,9 @@
-"""本机默认连接参数: 让常用命令零参数可用.
+"""本机当前生效的连接参数: 让常用命令零参数可用.
 
-全部取自 `docs/04-联机与调试.md` §1 的实测值. 命令行 `--id` / `--bitrate` /
-`--channel` / `--interface` 可逐项覆盖; 应答仲裁 ID(上位机 ID, 配置项 `0x13`)
-由 `GimClient.connect()` 从电驱自动读回, 不需要手填.
+由 `0x82` 刷新前的当前连接参数; 出厂默认 (ID 1 / 上位机 0 / 1 Mbps) 见
+`docs/04-联机与调试.md` §1. 命令行 `--id` / `--bitrate` / `--channel` /
+`--interface` 可逐项覆盖; 应答仲裁 ID(上位机 ID, 配置项 `0x13`) 由
+`GimClient.connect()` 从电驱自动读回, 不需要手填.
 """
 
 from __future__ import annotations

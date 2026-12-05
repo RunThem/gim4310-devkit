@@ -1,28 +1,62 @@
 """离线模拟电驱(不接硬件时使用).
 
-存在意义: 让 devkit 的解析/流程可以在没有电驱, 也没有 CAN 适配器的机器上
-被验证. 模拟器只实现**白名单内的只读命令**的应答; 即便有人绕过安全层,
-写入类命令也只返回成功码而不改变任何"物理状态"--因为它本来就没有电机.
+存在意义: 让 devkit 的解析, 流程与安全闸门可以在没有电驱, 也没有 CAN 适配器的机器上
+被验证, 也让操作者能在动真电机之前先用 `--sim` 走一遍命令. 模拟器实现:
+- 全部只读命令的应答;
+- 控制命令(启动/停止/中止/力矩/速度/位置)的应答, 并用一个简化运动学模型维护
+  输出轴角度, 转速与力矩, 使反馈帧与指标 `0x13`/`0x14` 随指令变化;
+- 写入命令(配置/参数/刷新/重置/消异常)的应答与持久化;
+- 异常态行为: 除 `B3` 外一律不应答([GIM §3.2.16]);
+- MIT 模式(`0x1C = 1`)的最小应答: 6 字节状态帧与异常查询, 用于验证协议闸门.
 
 所有模拟值都标注为模拟值, 不得当作实机参数引用(实机参数见 docs/06).
 """
 
 from __future__ import annotations
 
+import math
 import struct
 import time
 from dataclasses import dataclass, field
 
 from .frames import (
+    CMD_ABORT,
+    CMD_CALIBRATE,
+    CMD_CLEAR_FAULT,
     CMD_FAULT,
     CMD_INDICATOR,
+    CMD_POSITION,
     CMD_READ_CONFIG,
     CMD_READ_PARAM,
+    CMD_REFRESH_CONFIG,
+    CMD_RESET_CONFIG,
+    CMD_SPEED,
+    CMD_START,
+    CMD_STOP,
+    CMD_TORQUE,
+    CMD_UPGRADE,
     CMD_VERSION,
+    CMD_WRITE_CONFIG,
+    CMD_WRITE_PARAM,
     FRAME_LEN,
 )
-from .models import CONFIG_FLOAT
+from .models import (
+    CONFIG_FLOAT,
+    IND_BOARD_TEMP,
+    IND_IQ,
+    IND_MOTOR_TEMP,
+    IND_OUTPUT_ANGLE,
+    IND_OUTPUT_RPM,
+    POSITION_MIN_RAD,
+    POSITION_SPAN_RAD,
+    SPEED_MIN_RAD_S,
+    SPEED_SPAN_RAD_S,
+    TORQUE_SCALE_NM_PER_UNIT,
+)
 from .transport import CanFrame, Transport
+
+TWO_PI = 2.0 * math.pi
+RPM_TO_RAD_S = TWO_PI / 60.0
 
 #: 模拟机型参数(占位值, 非实机数据)
 SIM_CONFIGS: dict[tuple[int, int], int | float] = {
@@ -84,12 +118,16 @@ SIM_INDICATORS: dict[int, float] = {
 }
 
 
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
 @dataclass
 class MockGimDrive:
-    """一个只读可应答的假电驱."""
+    """一个会应答也会"转动"的假电驱."""
 
     drive_id: int = 0x01
-    host_id: int = 0x00
+    host_id: int | None = None
     fault_no: int = 0
     version: int = 0x00010203
     configs: dict[tuple[int, int], int | float] = field(
@@ -99,21 +137,166 @@ class MockGimDrive:
     indicators: dict[int, float] = field(
         default_factory=lambda: dict({i: SIM_INDICATORS.get(i, 0.0) for i in range(0x16)})
     )
-    #: 非白名单命令的"应答", 仅用于证明安全层拦截有效(正常情况下永远不会触发)
-    touch_write_commands: list[int] = field(default_factory=list)
+    #: 收到过的全部非只读命令字(含被固件拒绝的), 供测试对账
+    control_log: list[int] = field(default_factory=list)
 
+    # --- 运动学状态(输出轴口径) ---
+    enabled: bool = False
+    mode: str = ""                 # "" / "speed" / "position" / "torque"
+    angle_rad: float = 0.35        # 输出轴机械角, 多圈
+    omega_rad_s: float = 0.0       # 输出轴角速度
+    torque_nm: float = 0.0         # 输出力矩
+    temp_c: float = 36.0
+    accel_rpm_s: float = 240.0     # 速度环加速度上限
+    inertia_kg_m2: float = 0.004   # 折算到输出轴的转动惯量
+    friction_nm: float = 0.02      # 库仑摩擦(力矩模式用)
+    max_speed_rad_s: float = 60.0
+    trip_rpm: float | None = None  # 设定后超速即报软件异常
+    in_bootloader: bool = False
+    _target: float = field(default=0.0, repr=False)
+    _duration_s: float = field(default=0.0, repr=False)
+    _cmd_at: float = field(default=0.0, repr=False)
+    _cruise_rad_s: float = field(default=1.0, repr=False)
+    _clock: float = field(default_factory=time.monotonic, repr=False)
+    _heat: float = field(default=0.0, repr=False)
+
+    # --- 派生状态 ---------------------------------------------------------
+    @property
+    def protocol(self) -> int:
+        return int(self.configs.get((0x00, 0x1C), 0))
+
+    @property
+    def rpm(self) -> float:
+        return self.omega_rad_s / RPM_TO_RAD_S
+
+    @property
+    def reply_id(self) -> int:
+        """应答帧的仲裁 ID: 实机用上位机 ID(配置项 0x13)."""
+        if self.host_id is not None:
+            return self.host_id
+        host = self.configs.get((0x00, 0x13)) or self.drive_id
+        return int(host)
+
+    @property
+    def torque_full_scale_nm(self) -> float:
+        kt = float(self.configs[(CONFIG_FLOAT, 0x03)])
+        gear = float(self.configs[(0x00, 0x11)])
+        return TORQUE_SCALE_NM_PER_UNIT * kt * gear
+
+    def model_params(self):
+        """从模拟配置里取减速比与转矩常数, 构造 ModelParams."""
+        from .models import ModelParams
+
+        return ModelParams(
+            gear_ratio=float(self.configs[(0x00, 0x11)]),
+            torque_constant_nm_per_a=float(self.configs[(CONFIG_FLOAT, 0x03)]),
+        )
+
+    def rest(self) -> None:
+        """让模拟轴立即静止(测试夹具用)."""
+        self.omega_rad_s = 0.0
+        self.torque_nm = 0.0
+        self.mode = ""
+
+    # --- 运动学 -----------------------------------------------------------
+    def _command(self, mode: str, value: float, duration_s: float) -> None:
+        self.mode = mode
+        self._target = value
+        self._duration_s = max(0.0, duration_s)
+        self._cmd_at = time.monotonic()
+        if mode == "position":
+            step = abs(value - self.angle_rad)
+            self._cruise_rad_s = min(max(step / max(self._duration_s, 1e-3), 0.05), self.max_speed_rad_s)
+
+    def _advance(self, now: float) -> None:
+        dt = now - self._clock
+        self._clock = now
+        if dt <= 0:
+            return
+        dt = min(dt, 0.5)
+        active = self.enabled and bool(self.mode) and (now - self._cmd_at) < self._duration_s
+        omega, torque = self.omega_rad_s, 0.0
+
+        if not self.enabled:
+            step = self.accel_rpm_s * RPM_TO_RAD_S * dt
+            omega = 0.0 if abs(omega) <= step else omega - math.copysign(step, omega)
+        elif self.mode == "speed":
+            target_rpm = self._target if active else 0.0
+            limit = self.accel_rpm_s * dt
+            rpm = self.rpm + _clamp(target_rpm - self.rpm, -limit, limit)
+            omega = rpm * RPM_TO_RAD_S
+            torque = math.copysign(self.friction_nm * 1.5, omega) if abs(omega) > 1e-9 else 0.0
+        elif self.mode == "position":
+            delta = self._target - self.angle_rad
+            if active and abs(delta) > 1e-4:
+                omega = math.copysign(self._cruise_rad_s, delta)
+                if abs(omega * dt) >= abs(delta):
+                    self.angle_rad = self._target
+                    omega = 0.0
+            torque = math.copysign(self.friction_nm * 1.5, omega) if abs(omega) > 1e-9 else 0.0
+        elif self.mode == "torque":
+            if active:
+                torque = self._target
+            elif abs(omega) > 1e-3:
+                torque = -math.copysign(self.friction_nm, omega)
+            previous = omega
+            omega += torque / self.inertia_kg_m2 * dt
+            if not active and previous != 0.0 and math.copysign(1.0, omega) != math.copysign(1.0, previous):
+                omega, torque = 0.0, 0.0
+
+        self.omega_rad_s = omega
+        self.torque_nm = torque
+        self.angle_rad += omega * dt
+        self._heat = self._heat * math.exp(-dt / 15.0) + abs(torque) * dt
+        target_temp = 36.0 + min(20.0, self._heat * 40.0)
+        self.temp_c += (target_temp - self.temp_c) * 0.05 * dt
+
+        if self.trip_rpm is not None and abs(self.rpm) > self.trip_rpm:
+            self.fault_no |= 0x80
+            self.enabled = False
+            self.rest()
+
+    def feedback(self, command: int) -> bytes:
+        """按 [GIM §3.2.7] 打包 RES, Temp, Pos0, Pos1, ST0, ST1, ST2."""
+        self._advance(time.monotonic())
+        pos_int = int(((self.angle_rad - POSITION_MIN_RAD) % POSITION_SPAN_RAD) / POSITION_SPAN_RAD * 65535.0) & 0xFFFF
+        speed_int = int(_clamp(round((self.omega_rad_s - SPEED_MIN_RAD_S) / SPEED_SPAN_RAD_S * 4095.0), 0, 4095))
+        full = self.torque_full_scale_nm
+        torque_int = int(_clamp(round((self.torque_nm / full + 1.0) * 2047.5), 0, 4095))
+        return bytes([
+            command, 0x00, int(self.temp_c),
+            pos_int >> 8, pos_int & 0xFF,
+            speed_int >> 4,
+            ((speed_int & 0x0F) << 4) | (torque_int >> 8),
+            torque_int & 0xFF,
+        ])
+
+    # --- 协议 -------------------------------------------------------------
     def handle(self, frame: bytes) -> bytes | None:
-        """处理一帧请求, 返回应答帧; 未知命令返回 None(电驱不回复)."""
+        """处理一帧请求, 返回应答帧; 不应答的情况返回 None(电驱不回复)."""
         data = bytes(frame)
-        if len(data) != FRAME_LEN:
+        if len(data) != FRAME_LEN or self.in_bootloader:
             return None
+        self._advance(time.monotonic())
         cmd = data[0]
+        if self.protocol != 0:
+            return self._handle_mit(data)
 
         if cmd == CMD_VERSION:
             return bytes([CMD_VERSION, 0x00, 0x00, 0x00]) + struct.pack("<I", self.version)
-
         if cmd == CMD_FAULT:
+            # 与实机一致: 只有前 3 字节有效, 尾部是缓冲残留(全零)
             return bytes([CMD_FAULT, 0x00, self.fault_no, 0x00, 0x00, 0x00, 0x00, 0x00])
+
+        if self.fault_no:
+            # 异常态下拒绝响应一切指令, 只有 B3 能恢复 [GIM §3.2.16]
+            self.control_log.append(cmd)
+            if cmd == CMD_CLEAR_FAULT:
+                self.fault_no = 0
+                self.enabled = False
+                self.rest()
+                return bytes([CMD_CLEAR_FAULT, 0x00, 0, 0, 0, 0, 0, 0])
+            return None
 
         if cmd == CMD_READ_CONFIG:
             conf_type, conf_id = data[1], data[2]
@@ -136,26 +319,98 @@ class MockGimDrive:
 
         if cmd == CMD_INDICATOR:
             ind_id = data[1]
+            self.indicators[IND_BOARD_TEMP] = self.temp_c
+            self.indicators[IND_MOTOR_TEMP] = self.temp_c + 5.5
+            self.indicators[IND_OUTPUT_ANGLE] = self.angle_rad
+            self.indicators[IND_OUTPUT_RPM] = self.rpm
+            self.indicators[IND_IQ] = self.torque_nm / float(self.configs[(0x00, 0x11)]) / float(
+                self.configs[(CONFIG_FLOAT, 0x03)]
+            )
             value = self.indicators.get(ind_id)
             if value is None:
                 return bytes([CMD_INDICATOR, ind_id, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00])
             return bytes([CMD_INDICATOR, ind_id, 0x00, 0x00]) + struct.pack("<f", float(value))
 
-        # 以下分支在正常路径下不可达: GuardedTransport 已在 send 前拒绝
-        if cmd in (0x81, 0x82, 0x83, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0xA1, 0xB3, 0xB5, 0xC1):
-            self.touch_write_commands.append(cmd)
-            return bytes([cmd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        # --- 控制 ---
+        if cmd in (CMD_START, CMD_STOP, CMD_ABORT):
+            self.control_log.append(cmd)
+            if cmd == CMD_START:
+                self.enabled = True
+                self.rest()
+            elif cmd == CMD_STOP:
+                self.enabled = False
+                self.rest()
+            else:
+                self.rest()
+            return bytes([cmd, 0x00, 0, 0, 0, 0, 0, 0])
 
-        return None
+        if cmd in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):
+            self.control_log.append(cmd)
+            if not self.enabled:
+                return bytes([cmd, 0x01, 0, 0, 0, 0, 0, 0])  # 未启动: RES = 失败
+            value = struct.unpack("<f", data[1:5])[0]
+            duration_s = (data[5] | (data[6] << 8) | (data[7] << 16)) / 1000.0
+            self._command({CMD_TORQUE: "torque", CMD_SPEED: "speed", CMD_POSITION: "position"}[cmd], value, duration_s)
+            return self.feedback(cmd)
 
-    def model_params(self):
-        """从模拟配置里取减速比与转矩常数, 构造 ModelParams."""
-        from .models import ModelParams
+        # --- 写入 ---
+        if cmd == CMD_WRITE_CONFIG:
+            self.control_log.append(cmd)
+            conf_type, conf_id = data[1], data[2]
+            key = (conf_type, conf_id)
+            if key == (0x00, 0x15):
+                return bytes([cmd, conf_type, conf_id, 0x04, 0, 0, 0, 0])  # 只读寄存器
+            if key not in self.configs:
+                return bytes([cmd, conf_type, conf_id, 0x05, 0, 0, 0, 0])
+            value = struct.unpack("<f", data[4:8])[0] if conf_type == CONFIG_FLOAT else struct.unpack("<i", data[4:8])[0]
+            self.configs[key] = value
+            if key == (0x00, 0x12):
+                self.drive_id = int(value)
+            if key == (0x00, 0x13):
+                self.host_id = int(value)
+            return bytes([cmd, conf_type, conf_id, 0x00, 0, 0, 0, 0])
 
-        return ModelParams(
-            gear_ratio=float(self.configs[(0x00, 0x11)]),
-            torque_constant_nm_per_a=float(self.configs[(CONFIG_FLOAT, 0x03)]),
-        )
+        if cmd == CMD_WRITE_PARAM:
+            self.control_log.append(cmd)
+            para_id = data[1]
+            if para_id not in self.params:
+                return bytes([cmd, para_id, 0x00, 0x05, 0, 0, 0, 0])
+            self.params[para_id] = struct.unpack("<I", data[4:8])[0]
+            return bytes([cmd, para_id, 0x00, 0x00, 0, 0, 0, 0])
+
+        if cmd in (CMD_REFRESH_CONFIG, CMD_RESET_CONFIG):
+            self.control_log.append(cmd)
+            if cmd == CMD_RESET_CONFIG:
+                self.configs = dict(SIM_CONFIGS)
+            return bytes([cmd, 0x00, 0, 0, 0, 0, 0, 0])
+
+        if cmd == CMD_CALIBRATE:
+            self.control_log.append(cmd)
+            # 手册把该应答首字节印为 0xB4, 与获取指标项冲突; 模拟器照手册
+            return bytes([CMD_INDICATOR, data[1], 0x00, 0, 0, 0, 0, 0])
+
+        if cmd == CMD_UPGRADE:
+            self.control_log.append(cmd)
+            self.in_bootloader = True
+            return None
+
+        # 其余未知命令: 回响应码 0x02
+        self.control_log.append(cmd)
+        return bytes([cmd, 0x02, 0, 0, 0, 0, 0, 0])
+
+    def _handle_mit(self, data: bytes) -> bytes | None:
+        """MIT 模式最小应答: 6 字节; 异常查询必回, 动态帧仅使能后回."""
+        if data[:6] == b"\xff" * 6 and data[7] == 0xFB:
+            return bytes([self.drive_id & 0xFF, self.fault_no, 0, 0, 0, 0])
+        if self.fault_no or not self.enabled:
+            return None
+        pos_int = int((self.angle_rad - POSITION_MIN_RAD) / POSITION_SPAN_RAD * 65535.0) & 0xFFFF
+        speed_int = int(_clamp(round((self.omega_rad_s - SPEED_MIN_RAD_S) / SPEED_SPAN_RAD_S * 4095.0), 0, 4095))
+        torque_int = 0x800
+        return bytes([
+            self.drive_id & 0xFF, pos_int >> 8, pos_int & 0xFF,
+            speed_int >> 4, ((speed_int & 0x0F) << 4) | (torque_int >> 8), torque_int & 0xFF,
+        ])
 
 
 class SimulatedTransport(Transport):
@@ -177,8 +432,8 @@ class SimulatedTransport(Transport):
             return  # 目标 ID 不符, 模拟电驱不应答
         reply = self.drive.handle(payload)
         if reply is not None:
-            # 应答报文 ID 未在手册中定义(AGENTS §6-5), 模拟器采用电驱 ID
-            self._pending.append(CanFrame(self.drive.drive_id, bytes(reply), time.monotonic()))
+            # 应答报文 ID 未在手册中定义(AGENTS §6-5); 实机用上位机 ID, 模拟器从 reply_id 取
+            self._pending.append(CanFrame(self.drive.reply_id, bytes(reply), time.monotonic()))
 
     def recv(self, timeout_s: float) -> CanFrame | None:
         if self._pending:

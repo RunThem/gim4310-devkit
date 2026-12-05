@@ -1,28 +1,43 @@
-"""SteadyWin GIM4310 只读通信工具包.
+"""SteadyWin GIM4310 电驱通信与控制工具包(GIM 协议 rev2.2).
 
-对外 API 极简:
+对外 API:
 
-    from devkit import GimClient, frames
+    from devkit import GimClient, Risk, frames
     from devkit.transport import CanTransport
 
     with CanTransport("PCAN_USBBUS1", 1_000_000, "pcan") as link:
-        with GimClient(link, drive_id=1, dry_run=False) as motor:
-            print(motor.read_version().value)
+        with GimClient(link, 0x201, dry_run=False, permission=Risk.MOTION) as motor:
+            motor.connect()          # 协议闸门: 确认 GIM 模式, 自动读应答 ID
+            motor.ensure_no_fault()  # 先读异常
+            motor.start()
+            try:
+                motor.speed(30, 2000)     # 30 RPM, 2000 ms
+            finally:
+                motor.stop()
 
 安全边界(无法通过参数绕过):
-- 只允许 B1/B2/84/A2/B4 五类纯查询帧上总线(`safety.GuardedTransport`);
-- 没有力矩/速度/位置/启动/停止方法;
-- 控制帧的编码函数在 `frames.py`, 仅供离线核对, 无发送通道.
+- 每一帧按风险分级(`safety.Risk`), 高于 `permission` 的帧在 `GuardedTransport.send()`
+  被拒绝, 帧不会到达适配器;
+- `connect()` 之前只允许发两种协议下都零力矩的探针; 确认 `0x1C = 0` 后才放行 GIM 帧;
+- 运动类命令受 `safety.Limits` 约束, 超限直接拒绝.
 """
 
 from __future__ import annotations
 
 from . import frames, models, safety
-from .client import Exchange, GimClient, Reading
+from .client import Ack, Exchange, GimClient, LinkInfo, Reading
+from .defaults import (
+    DEFAULT_BITRATE,
+    DEFAULT_CHANNEL,
+    DEFAULT_DRIVE_ID,
+    DEFAULT_HOST_ID,
+    DEFAULT_INTERFACE,
+)
 from .errors import (
     ConfigError,
     DevkitError,
     FaultActiveError,
+    LinkStateError,
     NoReplyError,
     ProtocolError,
     ResponseError,
@@ -30,9 +45,10 @@ from .errors import (
     TransportError,
 )
 from .models import Feedback, ModelParams
+from .safety import CEILING, Limits, Risk
 from .transport import CanFrame, CanTransport, GuardedTransport, Transport
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -42,8 +58,18 @@ __all__ = [
     "GimClient",
     "Reading",
     "Exchange",
+    "Ack",
+    "LinkInfo",
     "Feedback",
     "ModelParams",
+    "Risk",
+    "Limits",
+    "CEILING",
+    "DEFAULT_DRIVE_ID",
+    "DEFAULT_HOST_ID",
+    "DEFAULT_BITRATE",
+    "DEFAULT_CHANNEL",
+    "DEFAULT_INTERFACE",
     "CanTransport",
     "CanFrame",
     "GuardedTransport",
@@ -51,6 +77,7 @@ __all__ = [
     "DevkitError",
     "ConfigError",
     "SafetyViolation",
+    "LinkStateError",
     "TransportError",
     "ProtocolError",
     "NoReplyError",

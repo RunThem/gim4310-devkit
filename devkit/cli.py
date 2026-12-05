@@ -510,7 +510,7 @@ def cmd_sim(args) -> int:
     else:
         print_readings(readings, show_frames=args.show_frames, verbose=args.verbose)
         print_summary(readings)
-        print(f"\n模拟器收到 {len(transport.sent)} 帧请求; 写入类命令调用 {len(drive.touch_write_commands)} 次(应为 0).")
+        print(f"\n模拟器收到 {len(transport.sent)} 帧请求; 写入类命令调用 {len(drive.control_log)} 次(应为 0).")
     return EXIT_OK if all(r.ok for r in readings) else EXIT_PROTOCOL
 
 

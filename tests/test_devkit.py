@@ -281,7 +281,7 @@ class ClientWithSimulatorTest(unittest.TestCase):
     def test_client_wraps_transport_in_guard(self):
         with self.assertRaises(SafetyViolation):
             self.client._transport.send(0x01, frames.encode_start())
-        self.assertEqual(self.drive.touch_write_commands, [])
+        self.assertEqual(self.drive.control_log, [])
 
 
 class NoReplyTest(unittest.TestCase):

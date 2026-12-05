@@ -83,6 +83,9 @@ python devkit.py snapshot  --id 1 --bitrate 1M --send    # 按 §7 顺序只读�
 | `devkit/simulator.py` | `MockGimDrive` + `SimulatedTransport` |
 | `devkit/cli.py` | argparse 子命令与输出 |
 | `tests/test_devkit.py` | 帧布局, 安全闸门, 反馈解码, 模拟器闭环, CLI 冒烟 |
+| `tools/check_punctuation.py` | 标点检查与改写(AGENTS §9.1), 供提交钩子调用 |
+| `tests/test_check_punctuation.py` | 检查器自检 |
+| `.githooks/pre-commit` | 提交前拦截全角标点 |
 
 ## 7. 实现中已规避的协议坑
 
@@ -107,3 +110,22 @@ python devkit.py snapshot  --id 1 --bitrate 1M --send    # 按 §7 顺序只读�
 - `AGENTS.md` - 工程红线, 环境事实, 协议速查, 文档缺陷, 联机顺序
 - `docs/01-GIM接口协议手册-rev2.2.md` - GIM 协议全文
 - `docs/02-MIT协议手册-rev1.4.md` - MIT 协议全文(本工具未使用)
+
+## 10. 标点检查
+
+规则见 `AGENTS.md` §9.1: 回复, 代码, 注释, 文档统一用英文半角标点, `,` `.` `;` `:` `?` `!` 后按需补一个空格.
+
+```bash
+python tools/check_punctuation.py --all          # 全仓库, 违规时退出码 1
+python tools/check_punctuation.py --staged       # 只查 git 暂存区
+python tools/check_punctuation.py --all --fix    # 自动改写: 替换标点 + 补空格
+python tools/check_punctuation.py --table        # 打印映射表与例外字符
+```
+
+提交时由 `.githooks/pre-commit` 自动检查暂存文件, 违规即拒绝提交. 钩子靠 `core.hooksPath` 生效, 新克隆需执行一次:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+检查器不做全仓库扫描, 只看本次提交涉及的文件; 需要一次性体检时用 `--all`.

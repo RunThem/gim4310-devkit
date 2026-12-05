@@ -340,3 +340,4 @@ torque_float = torque_int * (450*Kt*GR)/4095 - 225*Kt*GR   # N·m
 | 2026-12-06 | 新增 `docs/` 两份 Markdown 全文转录(逐页核对表结构); 本文件增 §0 阅读顺序; 修正 §4.2(`0xB5` 未列入表4)与 §6 第 3 条 |
 | 2026-12-06 | 新增 `devkit.py` + `devkit/`: GIM 协议只读工具. 默认 dry-run(不打开适配器), 白名单外命令在 `GuardedTransport.send()` 即抛 `SafetyViolation`, 无控制通道; `plan` 仅离线编码控制帧. 离线测试 41 项通过.**尚未对实机发送任何帧** |
 | 2026-12-06 | 新增 §9.1 标点(强制): 回复, 代码, 注释, 文档统一英文半角标点, 标点后按需补一个空格. 本文件全文按该规则整改, 转录标记由 `U+3014`/`U+3015` 改为 `[原文如此]` |
+| 2026-12-06 | 新增 `tools/check_punctuation.py`, `tests/test_check_punctuation.py`, `.githooks/pre-commit`: 标点检查(扫描/`--fix`/`--staged`/`--json`, 退出码 0/1/2)与提交拦截; 全部代码与文档按 §9.1 整改完毕. 离线测试 87 项 |

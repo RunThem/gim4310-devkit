@@ -231,7 +231,11 @@ def encode_torque_control(torque_nm: float, duration_ms: int) -> bytes:
 
 
 def encode_speed_control(speed_rpm: float, duration_ms: int) -> bytes:
-    """速度控制, float32 RPM + 24 位时长 ms [GIM §3.2.8]."""
+    """速度控制, float32 输出轴 RPM + 24 位时长 ms [GIM §3.2.8].
+
+    入参是输出轴 RPM, 与反馈和指标同口径; 电驱内部按 `0x11` 折算成电机侧转速再与
+    `0x02` 比较, 超过 `0x02`/`0x11` 的命令会被拒绝并置 `0x04`, 见 docs/05 §1.
+    """
     return make_frame(CMD_SPEED, *_f32_le(speed_rpm), *_duration_bytes(duration_ms))
 
 

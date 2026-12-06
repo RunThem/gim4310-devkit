@@ -16,7 +16,7 @@ import sys
 from contextlib import contextmanager
 
 from . import frames
-from .client import Ack, GimClient, Reading
+from .client import Ack, Exchange, GimClient, Reading
 from .defaults import (
     DEFAULT_BITRATE,
     DEFAULT_CHANNEL,
@@ -218,7 +218,10 @@ def print_readings_result(args, readings: list[Reading]) -> int:
     else:
         print_readings(readings, show_frames=args.show_frames, verbose=args.verbose)
         total, failed = summarize(readings)
-        print(f"\n共 {total} 项: 已发送 {total}, 失败 {failed}")
+        sent = sum(1 for r in readings if not r.key.startswith("derived."))
+        derived = total - sent
+        extra = f"(含推算 {derived} 项)" if derived else ""
+        print(f"\n共 {total} 项{extra}: 已发送 {sent}, 失败 {failed}")
     return EXIT_OK if all(r.ok for r in readings) else EXIT_PROTOCOL
 
 
@@ -247,9 +250,34 @@ def open_link(args):
 
 
 # --- 子命令: 只读 --------------------------------------------------------------
+def _output_limit_reading(readings: list[Reading]) -> Reading | None:
+    """由 `0x02` 最大转速与 `0x11` 减速比推出输出轴转速上限.
+
+    `0x02` 是电机侧 RPM 限幅, 输出上限 = `0x02` / `0x11`; 超过它的 `0x94` 命令会被
+    电驱拒绝并置 `0x04`, 见 docs/05 §1 第 31 条.
+    """
+    values = {r.key: r.value for r in readings if r.ok}
+    max_rpm, ratio = values.get("config.00.02"), values.get("config.00.11")
+    if not isinstance(max_rpm, (int, float)) or not isinstance(ratio, (int, float)) or ratio <= 0:
+        return None
+    return Reading(
+        key="derived.output_limit_rpm",
+        name="输出轴转速上限",
+        value=round(float(max_rpm) / float(ratio), 3),
+        unit="RPM",
+        exchange=Exchange("derived", b""),
+        note="0x02 电机侧限幅 / 0x11; 超过的命令被拒并置 0x04",
+    )
+
+
 def cmd_status(args) -> int:
     with open_link(args) as client:
         readings = client.snapshot(full=args.full)
+    limit = _output_limit_reading(readings)
+    if limit is not None:
+        keys = [r.key for r in readings]
+        at = keys.index("config.00.11") + 1 if "config.00.11" in keys else len(readings)
+        readings = readings[:at] + [limit] + readings[at:]
     return print_readings_result(args, readings)
 
 

@@ -17,7 +17,7 @@ from unittest import mock
 from devkit import frames
 from devkit.cli import main as cli_main
 from devkit.client import GimClient
-from devkit.errors import ConfigError, NoReplyError, ResponseError, TransportError
+from devkit.errors import ConfigError, NoReplyError, ProtocolError, ResponseError, TransportError
 from devkit.models import CONFIG_INT, ModelParams, config_position_to_rad, describe_fault
 from devkit.transport import CanFrame, CanTransport, Transport
 
@@ -80,6 +80,16 @@ class FrameLayoutTest(unittest.TestCase):
         indicator_reply = bytes.fromhex("B400000000000000")
         self.assertEqual(frames.res_code(indicator_reply), 0x00)
 
+    def test_indicator_reply_echo_is_checked(self):
+        reply = bytes([0xB4, 0x01, 0x00, 0x00]) + struct.pack("<f", 33.0)
+        self.assertAlmostEqual(frames.decode_indicator_value(reply, 0x01), 33.0, places=4)
+        with self.assertRaises(ProtocolError):
+            frames.decode_indicator_value(reply, 0x00)
+
+    def test_indicator_reply_rejects_other_command(self):
+        with self.assertRaises(ProtocolError):
+            frames.decode_indicator_value(frames.encode_get_version(), 0x00)
+
 
 class FeedbackDecodeTest(unittest.TestCase):
     def test_decode_known_frame(self):
@@ -141,6 +151,16 @@ class ModelHelpersTest(unittest.TestCase):
         self.assertEqual(describe_fault(0x02 | 0x08), "过压 + 过温")
 
 
+class WrongEchoDrive(MockGimDrive):
+    """指标应答把 IndID 回显改错的假电驱, 用于验证客户端校验回显."""
+
+    def handle(self, frame: bytes):
+        reply = super().handle(frame)
+        if reply is not None and reply[0] == 0xB4:
+            return bytes([reply[0], (reply[1] + 1) & 0xFF]) + reply[2:]
+        return reply
+
+
 class ClientTest(unittest.TestCase):
     def setUp(self):
         self.drive = MockGimDrive()
@@ -171,6 +191,13 @@ class ClientTest(unittest.TestCase):
 
     def test_read_indicator(self):
         self.assertAlmostEqual(self.client.read_indicator(0x00).value, 48.0, places=5)
+
+    def test_read_indicator_rejects_wrong_echo(self):
+        drive = WrongEchoDrive()
+        client = GimClient(FakeTransport(drive), drive.drive_id, timeout_s=0.02, retries=0)
+        self.addCleanup(client.close)
+        with self.assertRaises(ProtocolError):
+            client.read_indicator(0x00)
 
     def test_unknown_indicator_raises_response_error(self):
         with self.assertRaises(ResponseError) as ctx:

@@ -161,10 +161,16 @@ PARAM_INDEX: dict[int, ParamSpec] = {p.para_id: p for p in PARAM_SPECS}
 
 # --- 表 10 指标项 ------------------------------------------------------------
 INDICATOR_SPECS: tuple[IndicatorSpec, ...] = (
-    IndicatorSpec(0x00, "母线电压", "V"),
+    IndicatorSpec(
+        0x00, "母线电压", "V",
+        note="固件 0x21 不更新, 恒读 2.552772 V; 不可用于保护或功率计算",
+    ),
     IndicatorSpec(0x01, "板载温度", "℃"),
     IndicatorSpec(0x02, "电机温度", "℃"),
-    IndicatorSpec(0x03, "功率", "W"),
+    IndicatorSpec(
+        0x03, "功率", "W",
+        note="固件 0x21 不更新, 恒读 0 W; 不可用于功率计算",
+    ),
     IndicatorSpec(0x04, "Ia 电流", "A"),
     IndicatorSpec(0x05, "Ib 电流", "A"),
     IndicatorSpec(0x06, "Ic 电流", "A"),

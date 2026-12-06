@@ -220,7 +220,7 @@ class GimClient:
         request = frames.encode_read_indicator(ind_id)
         ex = self._exchange(request, f"获取指标项 {name}", (frames.CMD_INDICATOR,))
         self._check(ex.reply, frames.CMD_INDICATOR)
-        value = frames.decode_indicator_value(ex.reply)
+        value = frames.decode_indicator_value(ex.reply, ind_id)
         note = spec.note if spec else ""
         return Reading(f"ind.{ind_id:02X}", name, value, unit, ex, note)
 

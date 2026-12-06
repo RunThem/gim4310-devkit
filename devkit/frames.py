@@ -300,9 +300,20 @@ def decode_param_value(frame: bytes) -> int:
     return struct.unpack("<I", check_frame(frame)[4:8])[0]
 
 
-def decode_indicator_value(frame: bytes) -> float:
-    """指标项为 IEEE 单精度浮点 [GIM §3.2.17]."""
-    return struct.unpack("<f", check_frame(frame)[4:8])[0]
+def decode_indicator_value(frame: bytes, ind_id: int | None = None) -> float:
+    """指标项为 IEEE 单精度浮点 [GIM §3.2.17].
+
+    应答 BYTE1 回显 IndID. 给出 `ind_id` 时校验回显, 避免把迟到的上一条指标
+    应答当成本条解析(超时后电驱可能补发上一条应答).
+    """
+    data = check_frame(frame)
+    if data[0] != CMD_INDICATOR:
+        raise ProtocolError(f"期望 0xB4 应答, 实际首字节 0x{data[0]:02X}")
+    if ind_id is not None and data[1] != int(ind_id) & 0xFF:
+        raise ProtocolError(
+            f"指标应答回显不符: 请求 0x{int(ind_id):02X}, 应答 0x{data[1]:02X}"
+        )
+    return struct.unpack("<f", data[4:8])[0]
 
 
 def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:

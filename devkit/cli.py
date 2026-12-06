@@ -4,8 +4,9 @@
 没有授权开关, 没有模拟器, 也没有 dry-run.
 
 运动类命令(spin/move/jog/torque)走 `motion.MotionRunner`: 启动前速度 0 覆盖残留指令,
-`finally` 里无条件停止. 速度与力矩模式默认带缓启动/缓停止(`--ramp` 调整, `0` 关闭),
-避免自由放置的电机在起停时抽搐. `raw` 直接发送任意 8 字节帧.
+`finally` 里无条件停止. 速度与力矩模式默认带缓启动/缓停止
+(`--ramp`/`--accel-rpm-s`/`--decel-rpm-s` 调整), 避免自由放置的电机在起停时抽搐.
+`raw` 直接发送任意 8 字节帧.
 """
 
 from __future__ import annotations
@@ -44,7 +45,15 @@ from .models import (
     config_spec,
     param_spec,
 )
-from .motion import DEFAULT_CRUISE_RPM, DEFAULT_RAMP_S, MotionPlan, MotionReport, MotionRunner
+from .motion import (
+    DEFAULT_ACCEL_RPM_S,
+    DEFAULT_CRUISE_RPM,
+    DEFAULT_DECEL_RPM_S,
+    DEFAULT_RAMP_S,
+    MotionPlan,
+    MotionReport,
+    MotionRunner,
+)
 from .transport import CanTransport
 
 EXIT_OK = 0
@@ -482,9 +491,11 @@ def _target_rad(args) -> float:
 
 def _build_plan(args, runner: MotionRunner) -> MotionPlan:
     if args.command == "spin":
-        return runner.plan_spin(args.rpm, args.seconds, ramp_s=args.ramp)
+        return runner.plan_spin(
+            args.rpm, args.seconds, ramp_s=args.ramp, accel_rpm_s=args.accel, decel_rpm_s=args.decel
+        )
     if args.command == "torque":
-        return runner.plan_torque(args.nm, args.seconds, ramp_s=args.ramp)
+        return runner.plan_torque(args.nm, args.seconds, ramp_s=args.ramp, decel_rpm_s=args.decel)
     return runner.plan_move(
         _target_rad(args),
         relative=args.command == "jog",
@@ -531,8 +542,12 @@ def _make_printer(args):
             phase = payload["phase"]
             if phase == "ramp_up":
                 say(f"  缓启动 {payload['seconds']:g} s: 0 -> {payload['target']:g}")
-            elif phase == "ramp_down":
-                say(f"  缓停止 {payload['seconds']:g} s: {payload['target']:g} -> 0")
+        elif kind == "decel":
+            if payload["mode"] == "speed":
+                say(f"  缓停止 {payload['seconds']:.2f} s: {payload['from_value']:+.1f} RPM -> 0 "
+                    f"({payload['rate']:g} RPM/s)")
+            else:
+                say(f"  缓释放 {payload['seconds']:.2f} s: {payload['from_value']:g} -> 0 N·m(轴未转)")
         elif kind == "settle":
             fb = payload["feedback"]
             what = "0x93 力矩" if fb.command == frames.CMD_TORQUE else "0x94 速度"
@@ -571,14 +586,28 @@ def _print_report(args, report: MotionReport) -> int:
           f"指令 {_res(report.res_command)}{zero}")
     if report.ramp_s is not None:
         applied = report.ramp_applied_s or 0.0
-        note = "" if applied == report.ramp_s else f"(受时长限制收窄到 {applied:g} s)"
-        text = "不缓" if report.ramp_s <= 0 else f"{report.ramp_s:g} s{note}"
-        print(f"  缓起停    {text}")
+        wanted = report.ramp_target_s or 0.0
+        if applied <= 0:
+            text = "不缓"
+        else:
+            text = f"{applied:.2f} s"
+            notes = []
+            if report.accel_rpm_s and wanted > report.ramp_s + 1e-9:
+                notes.append(f"{report.accel_rpm_s:g} RPM/s")
+            if wanted > applied + 1e-9:
+                notes.append(f"按此需 {wanted:.2f} s, 受运行时长限制")
+            if notes:
+                text += "(" + ", ".join(notes) + ")"
+        print(f"  缓启动    {text}")
+    if report.decel_s is not None:
+        from_rpm = "-" if report.decel_from_rpm is None else f"{report.decel_from_rpm:.1f} RPM"
+        print(f"  缓停止    {report.decel_s:.2f} s(起 {from_rpm})")
     stop_text = ", ".join("无应答" if res < 0 else f"0x{res:02X}" for res in report.stop_res) or "-"
     rpm_before = "-" if report.rpm_before_stop is None else f"{report.rpm_before_stop:.2f} RPM"
     rpm_after = "-" if report.rpm_after_stop is None else f"{report.rpm_after_stop:.2f} RPM"
     print(f"  停止      {stop_text}; 停止前 {rpm_before}, 停止后 {rpm_after}")
     print(f"  峰值转速  {report.peak_rpm:.2f} RPM")
+    print(f"  总耗时    {report.total_s:.2f} s")
     travel = "-" if report.travel_deg is None else f"{report.travel_deg:+.2f}°({report.travel_rad:+.5f} rad)"
     start = "-" if report.angle_start is None else f"{report.angle_start:+.5f}"
     end = "-" if report.angle_end is None else f"{report.angle_end:+.5f}"
@@ -643,8 +672,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  python devkit.py status                        # 只读体检(出厂默认 ID 1 / 500k / PCAN_USBBUS1)\n"
             "  python devkit.py config get gear               # 别名读配置项(0x11 减速比)\n"
             "  python devkit.py config set 0x02 3000          # 改配置项\n"
-            "  python devkit.py spin --rpm 30 --seconds 2     # 速度模式(默认 0.5 s 缓启动/缓停止)\n"
-            "  python devkit.py spin --rpm 30 --seconds 2 --ramp 0   # 关闭缓起停(仅台架)\n"
+            "  python devkit.py spin --rpm 30 --seconds 2     # 速度模式(120 RPM/s 爬坡, 按转速缓停)\n"
+            "  python devkit.py spin --rpm 120 --seconds 2 --accel-rpm-s 60  # 更慢的爬坡\n"
+            "  python devkit.py spin --rpm 30 --seconds 2 --ramp 0   # 缓启动阶跃(缓停仍按斜率)\n"
+            "  python devkit.py spin --rpm 300 --seconds 2 --decel-rpm-s 60  # 更慢的缓停\n"
             "  python devkit.py jog --deg 15                  # 相对当前位置转 15 度\n"
             "  python devkit.py move --rad 1.5                # 到绝对位置 1.5 rad(多圈)\n"
             "  python devkit.py torque --nm 0.05 --seconds 0.2\n"
@@ -715,22 +746,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_raw.add_argument("--hex", type=_hex_bytes, required=True, help="8 字节十六进制帧")
 
     # 运动
-    p_spin = add("spin", cmd_motion, "速度模式运行(0x94); 默认 0.5 s 缓启动/缓停止")
+    p_spin = add("spin", cmd_motion, "速度模式运行(0x94); 默认按 120 RPM/s 爬坡, 缓停按实际转速")
     p_spin.add_argument("--rpm", type=float, required=True, help="目标输出轴转速, 负值为反转")
-    p_spin.add_argument("--seconds", type=float, required=True, help="持续秒数")
+    p_spin.add_argument("--seconds", type=float, required=True, help="运行秒数(含缓启动)")
     p_spin.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                        help=f"缓启动/缓停止秒数(默认 {DEFAULT_RAMP_S:g}, 含在 --seconds 内; 0 = 不缓)")
+                        help=f"缓启动时长下限, 也是缓停止下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)")
+    p_spin.add_argument("--accel-rpm-s", dest="accel", type=float, default=DEFAULT_ACCEL_RPM_S,
+                        help=f"缓启动加速度 RPM/s(默认 {DEFAULT_ACCEL_RPM_S:g}; 120 RPM 需 1.0 s; 0 = 只用 --ramp)")
+    p_spin.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
+                        help=f"缓停止减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g}; 越大停得越快; 0 = 只用 --ramp)")
     p_spin.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
     p_move = add("move", cmd_motion, "到绝对位置(0x95)")
     _add_target_args(p_move)
     p_jog = add("jog", cmd_motion, "相对当前位置转动(0x95)")
     _add_target_args(p_jog)
-    p_torque = add("torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 默认 0.5 s 缓启动/缓停止")
+    p_torque = add("torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 停止时按实际转速缓减速")
     p_torque.add_argument("--nm", type=float, required=True,
                           help="目标力矩 N·m; 0.1 N·m 量级常低于静摩擦只出力不转, 空载约 0.3 N·m 起转")
-    p_torque.add_argument("--seconds", type=float, default=0.2, help="持续秒数(默认 0.2)")
+    p_torque.add_argument("--seconds", type=float, default=0.2, help="运行秒数(默认 0.2)")
     p_torque.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                          help=f"缓启动/缓停止秒数(默认 {DEFAULT_RAMP_S:g}, 含在 --seconds 内; 0 = 不缓)")
+                          help=f"缓启动秒数, 也是缓停止时长下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)")
+    p_torque.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
+                          help=f"缓停止减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g}; 越大停得越快; 0 = 只用 --ramp)")
     p_torque.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
 
     return parser

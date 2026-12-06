@@ -9,14 +9,23 @@
 Duration 到期不停车, `0x97` 中止也不停车.
 
 速度与力矩模式默认带缓启动/缓停止. 这两类模式的电机往往没有固定(放在桌上或拿在
-手上), 目标值阶跃会让反作用力矩瞬间跳变, 表现为抽搐. 斜坡用 smoothstep 在
-`ramp_s` 内把指令从 0 拉到目标值, 结束时再缓降到 0; 速度模式随后保持 0 直到输出轴
-停住(最多 SETTLE_MAX_S), 之后才发 `0x92`. 斜坡包含在总时长内, 两端各取
-min(ramp_s, duration/2), 中间是保持段. 位置模式由电驱自己生成运动曲线, 不再叠加
-斜坡.
+手上), 目标值阶跃会让反作用力矩瞬间跳变, 表现为抽搐.
 
-力矩模式的缓停止只把力矩指令缓降到 0, 轴会按惯性继续转; 需要主动减速请用速度或
-位置模式.
+- 缓启动: 速度模式按 max(ramp_s, |目标转速| / `accel_rpm_s`) 的时长把速度环目标从 0
+  爬到目标值(默认 120 RPM/s, 120 RPM 需 1.0 s); 力矩模式把力矩指令在 ramp_s 内爬坡.
+  缓启动都包含在运行时长内, 时长不够时按时长截断.
+- 缓停止: 运行时长结束后单独执行, 时长 = max(ramp_s, 实际转速 / `decel_rpm_s`),
+  转速越高越久. 速度模式把速度环目标按 S 形降到 0; 力矩模式在轴已转起来时切到
+  速度环按同样的曲线刹车, 轴没转则只把力矩缓释放到 0.
+- 速度模式最后保持 0 直到输出轴停住(最多 SETTLE_MAX_S), 之后才发 `0x92`.
+
+位置模式由电驱自己生成运动曲线, 不再叠加斜坡.
+
+每拍速度/力矩目标的 `Duration` 只写一个控制周期, 不写整段剩余时长. 电驱把
+`Duration` 当作到达该目标所用的时间(插值窗口): 若把整段剩余时长写进去, 电驱会把
+目标摊到整段运行时长上缓慢逼近, 上位机的斜坡完全被压过去 -- `spin --rpm 400
+--seconds 40` 会一直线性加速到最后一刻才接近目标. 写一个周期后, 插值窗口不跨拍,
+起停曲线由本模块的斜坡决定 (实测, 见 docs/03 §8).
 
 运动执行器不做授权, 不做限值校验, 也不做前置检查; 这些由调用者决定.
 """
@@ -45,8 +54,14 @@ RAD_S_TO_RPM = 60.0 / TWO_PI
 #: 位置模式默认巡航转速与最短时长
 DEFAULT_CRUISE_RPM = 30.0
 MIN_MOVE_S = 0.2
-#: 速度/力矩模式默认的缓启动/缓停止时长(秒); 0 表示不缓, 直接给目标值
+#: 速度/力矩模式默认的缓启动时长(秒), 也是缓启动/缓停止时长的下限; 0 表示阶跃
 DEFAULT_RAMP_S = 0.5
+#: 速度模式默认的缓启动加速度(RPM/s): 120 RPM 用 1.0 s 爬到, 0 表示只用 ramp 固定时长
+DEFAULT_ACCEL_RPM_S = 120.0
+#: 默认减速斜率(RPM/s): 缓停止时长 >= 实际转速 / 该值; 0 表示只用 ramp 固定时长
+DEFAULT_DECEL_RPM_S = 120.0
+#: 力矩模式下转速高于该值才切到速度环刹车, 否则只缓释放力矩
+BRAKE_MIN_RPM = 5.0
 #: 缓降到 0 后等输出轴真正停住的上限与判定阈值(速度模式)
 SETTLE_MAX_S = 0.5
 SETTLE_RPM = 1.0
@@ -63,23 +78,45 @@ def smoothstep(x: float) -> float:
     return x * x * (3.0 - 2.0 * x)
 
 
-def ramp_setpoint(target: float, elapsed: float, duration: float, ramp_s: float) -> tuple[float, str]:
-    """把目标值夹成 缓启动 -> 保持 -> 缓停止 三段, 返回 (本拍目标值, 阶段).
+def ramp_in_setpoint(target: float, elapsed: float, duration: float, ramp_s: float) -> tuple[float, str]:
+    """运行段的目标值: 缓启动 -> 保持, 返回 (本拍目标值, 阶段).
 
-    斜坡包含在总时长内: 两端各取 min(ramp_s, duration/2), 其余为保持段.
+    缓启动包含在运行时长内, 取 `min(ramp_s, duration)`; 缓停止不在本函数里,
+    由调用者在运行时长结束后按实际转速单独执行.
     `ramp_s` = 0 或 `duration` <= 0 时不缓, 全程给目标值(阶跃).
-    阶段为 "ramp_up" / "cruise" / "ramp_down".
+    阶段为 "ramp_up" / "cruise".
     """
     if ramp_s <= 0 or duration <= 0:
         return target, "cruise"
-    edge = min(float(ramp_s), float(duration) / 2.0)
+    edge = min(float(ramp_s), float(duration))
     if edge <= 0:
         return target, "cruise"
     if elapsed < edge:
         return target * smoothstep(elapsed / edge), "ramp_up"
-    if elapsed < duration - edge:
-        return target, "cruise"
-    return target * (1.0 - smoothstep((elapsed - (duration - edge)) / edge)), "ramp_down"
+    return target, "cruise"
+
+
+def ramp_seconds(target_rpm: float, ramp_s: float, accel_rpm_s: float) -> float:
+    """速度模式的缓启动时长: 目标转速越高越长, 下限为 ramp_s.
+
+    `ramp_s` <= 0 时返回 0(阶跃); `accel_rpm_s` <= 0 时不按加速度缩放, 直接用 ramp_s.
+    120 RPM 在默认 120 RPM/s 下需要 1.0 s.
+    """
+    if ramp_s <= 0:
+        return 0.0
+    if accel_rpm_s <= 0:
+        return float(ramp_s)
+    return max(float(ramp_s), abs(float(target_rpm)) / float(accel_rpm_s))
+
+
+def decel_seconds(speed_rpm: float, ramp_s: float, decel_rpm_s: float) -> float:
+    """缓停止时长: 转速越高越长, 下限为 ramp_s.
+
+    `decel_rpm_s` <= 0 时不按斜率缩放, 直接用 ramp_s(旧行为).
+    """
+    if decel_rpm_s <= 0:
+        return max(0.0, float(ramp_s))
+    return max(float(ramp_s), abs(float(speed_rpm)) / float(decel_rpm_s))
 
 
 @dataclass
@@ -94,7 +131,9 @@ class MotionPlan:
     relative: bool = False        # True: 目标是相对当前角的增量(jog)
     cruise_rpm: float = DEFAULT_CRUISE_RPM
     hold_ms: int = 250            # 启动后"速度 0"保持段
-    ramp_s: float = 0.0           # 速度/力矩模式的缓启动/缓停止时长; 0 = 阶跃
+    ramp_s: float = 0.0           # 缓启动时长下限, 也是缓停止时长下限; 0 = 阶跃
+    accel_rpm_s: float = DEFAULT_ACCEL_RPM_S  # 速度模式缓启动加速度; 0 = 只用 ramp_s
+    decel_rpm_s: float = DEFAULT_DECEL_RPM_S  # 缓停止减速斜率; 0 = 只用 ramp_s
 
 
 @dataclass
@@ -105,6 +144,7 @@ class Sample:
     temp_c: float | None
     iq_a: float | None
     command: float | None = None  # 本拍下发的目标值(RPM 或 N·m)
+    command_mode: str | None = None  # "speed" / "torque"
 
 
 @dataclass
@@ -122,8 +162,13 @@ class MotionReport:
     feedback: frames.Feedback | None = None
     samples: list[Sample] = field(default_factory=list)
     stop_res: list[int] = field(default_factory=list)
-    ramp_s: float | None = None         # 规划的缓启动/缓停止时长
-    ramp_applied_s: float | None = None  # 受总时长限制后实际使用的时长
+    ramp_s: float | None = None         # 规划的缓启动时长下限
+    ramp_target_s: float | None = None  # 按加速度折算的目标缓启动时长(未受运行时长截断)
+    ramp_applied_s: float | None = None  # 受运行时长限制后实际使用的缓启动时长
+    accel_rpm_s: float | None = None    # 速度模式使用的缓启动加速度
+    decel_s: float | None = None        # 实际缓停止时长
+    decel_from_rpm: float | None = None  # 缓停止起始转速
+    total_s: float = 0.0                # 从主指令发出到停止的总耗时
     last_command: float | None = None    # 最近一次下发的目标值(RPM 或 N·m)
     fault_before: int | None = None
     fault_after: int | None = None
@@ -173,7 +218,12 @@ class MotionReport:
             "duration_s": round(self.duration_s, 3),
             "target": self.target,
             "ramp_s": self.ramp_s,
+            "ramp_target_s": None if self.ramp_target_s is None else round(self.ramp_target_s, 3),
             "ramp_applied_s": None if self.ramp_applied_s is None else round(self.ramp_applied_s, 3),
+            "accel_rpm_s": self.accel_rpm_s,
+            "decel_s": None if self.decel_s is None else round(self.decel_s, 3),
+            "decel_from_rpm": None if self.decel_from_rpm is None else round(self.decel_from_rpm, 3),
+            "total_s": round(self.total_s, 3),
             "res": {
                 "start": self.res_start,
                 "hold": self.res_hold,
@@ -208,6 +258,7 @@ class MotionReport:
                     "temp_c": s.temp_c,
                     "iq_a": s.iq_a,
                     "cmd": None if s.command is None else round(s.command, 4),
+                    "cmd_mode": s.command_mode,
                 }
                 for s in self.samples
             ],
@@ -232,6 +283,8 @@ class MotionRunner:
             raise ConfigError(f"监视频率 {hz} Hz 超出范围 (0, 200]")
         self.client = client
         self.period_s = 1.0 / float(hz)
+        #: 每拍速度/力矩目标写入的 Duration(ms): 一个控制周期, 见模块说明
+        self.setpoint_ms = max(1, int(round(self.period_s * 1000.0)))
         self.start_retries = max(0, int(start_retries))
         self.restart_delay_s = float(restart_delay_s)
         self.clock = clock
@@ -257,32 +310,63 @@ class MotionRunner:
         return seconds
 
     def _check_ramp(self, seconds: float) -> float:
-        seconds = self._finite(seconds, "缓启动/缓停止时长")
+        seconds = self._finite(seconds, "缓启动时长")
         if seconds < 0:
-            raise ConfigError(f"缓启动/缓停止时长不能为负, 实际 {seconds:g} s")
+            raise ConfigError(f"缓启动时长不能为负, 实际 {seconds:g} s")
         return seconds
 
-    def plan_spin(self, rpm: float, seconds: float, *, ramp_s: float = DEFAULT_RAMP_S) -> MotionPlan:
+    def _check_accel_rate(self, rpm_s: float) -> float:
+        rpm_s = self._finite(rpm_s, "缓启动加速度")
+        if rpm_s < 0:
+            raise ConfigError(f"缓启动加速度不能为负, 实际 {rpm_s:g} RPM/s")
+        return rpm_s
+
+    def _check_decel_rate(self, rpm_s: float) -> float:
+        rpm_s = self._finite(rpm_s, "减速斜率")
+        if rpm_s < 0:
+            raise ConfigError(f"减速斜率不能为负, 实际 {rpm_s:g} RPM/s")
+        return rpm_s
+
+    def plan_spin(
+        self,
+        rpm: float,
+        seconds: float,
+        *,
+        ramp_s: float = DEFAULT_RAMP_S,
+        accel_rpm_s: float = DEFAULT_ACCEL_RPM_S,
+        decel_rpm_s: float = DEFAULT_DECEL_RPM_S,
+    ) -> MotionPlan:
         rpm = self._finite(rpm, "转速")
         seconds = self._check_seconds(seconds)
         ramp_s = self._check_ramp(ramp_s)
+        accel_rpm_s = self._check_accel_rate(accel_rpm_s)
+        decel_rpm_s = self._check_decel_rate(decel_rpm_s)
         duration_ms = int(round(seconds * 1000))
-        timing = f", 缓起停 {ramp_s:g} s(含在时长内)" if ramp_s > 0 else ", 无缓起停"
+        ramp_est = ramp_seconds(rpm, ramp_s, accel_rpm_s)
+        timing = f", 缓启动 {ramp_est:g} s(含在运行内)" if ramp_est > 0 else ""
         return MotionPlan(
-            "spin", f"速度模式: 目标 {rpm:g} RPM, 时长 {seconds:g} s{timing}", "speed", rpm,
-            duration_ms, ramp_s=ramp_s,
+            "spin", f"速度模式: 目标 {rpm:g} RPM, 运行 {seconds:g} s{timing}, 缓停止另计", "speed",
+            rpm, duration_ms, ramp_s=ramp_s, accel_rpm_s=accel_rpm_s, decel_rpm_s=decel_rpm_s,
         )
 
-    def plan_torque(self, torque_nm: float, seconds: float, *, ramp_s: float = DEFAULT_RAMP_S) -> MotionPlan:
+    def plan_torque(
+        self,
+        torque_nm: float,
+        seconds: float,
+        *,
+        ramp_s: float = DEFAULT_RAMP_S,
+        decel_rpm_s: float = DEFAULT_DECEL_RPM_S,
+    ) -> MotionPlan:
         """力矩模式: 空载时轴会持续加速; 0.1 N·m 量级常低于本机空载静摩擦, 只出力不转."""
         torque_nm = self._finite(torque_nm, "力矩")
         seconds = self._check_seconds(seconds)
         ramp_s = self._check_ramp(ramp_s)
+        decel_rpm_s = self._check_decel_rate(decel_rpm_s)
         duration_ms = int(round(seconds * 1000))
-        timing = f", 缓起停 {ramp_s:g} s(含在时长内)" if ramp_s > 0 else ", 无缓起停"
+        timing = f", 缓启动 {ramp_s:g} s(含在运行内)" if ramp_s > 0 else ""
         return MotionPlan(
-            "torque", f"力矩模式: 目标 {torque_nm:g} N·m, 时长 {seconds:g} s{timing}", "torque",
-            torque_nm, duration_ms, ramp_s=ramp_s,
+            "torque", f"力矩模式: 目标 {torque_nm:g} N·m, 运行 {seconds:g} s{timing}, 停止时缓减速",
+            "torque", torque_nm, duration_ms, ramp_s=ramp_s, decel_rpm_s=decel_rpm_s,
         )
 
     def plan_move(
@@ -323,6 +407,7 @@ class MotionRunner:
         client = self.client
         report = MotionReport(plan.kind, plan.describe)
         armed = False
+        t0: float | None = None
         try:
             report.fault_before = self._fault_value()
             first = self._sample(0.0)
@@ -362,14 +447,20 @@ class MotionRunner:
                 self.emit("command", feedback=report.feedback, t0=t0)
                 self._monitor(report, t0, duration_s)
             else:
+                wanted = (
+                    ramp_seconds(plan.value, plan.ramp_s, plan.accel_rpm_s)
+                    if plan.mode == "speed" else plan.ramp_s
+                )
                 report.ramp_s = plan.ramp_s
-                report.ramp_applied_s = min(plan.ramp_s, duration_s / 2.0)
+                report.ramp_target_s = wanted
+                report.ramp_applied_s = min(wanted, duration_s)
+                report.accel_rpm_s = plan.accel_rpm_s if plan.mode == "speed" else None
                 self._run_ramped(report, plan, t0, duration_s)
         except KeyboardInterrupt:
             report.error = "用户中断(Ctrl-C)"
             self.emit("error", message=report.error)
-            if armed and plan.mode in ("speed", "torque"):
-                self._ease_down(report, plan)
+            if armed and t0 is not None and plan.mode in ("speed", "torque"):
+                self._ease_down(report, plan, t0)
         except DevkitError as exc:
             report.error = f"{type(exc).__name__}: {exc}"
             self.emit("error", message=report.error)
@@ -378,6 +469,8 @@ class MotionRunner:
         finally:
             if armed:
                 report.executed = True
+                if t0 is not None:
+                    report.total_s = self.clock() - t0
                 self._safe_stop(report)
         return report
 
@@ -413,14 +506,26 @@ class MotionRunner:
             self.client.indicator(IND_IQ),
         )
 
-    def _send_setpoint(self, plan: MotionPlan, value: float, duration_ms: int) -> frames.Feedback:
-        """按命令类型下发一拍速度/力矩目标."""
-        if plan.mode == "torque":
-            return self.client.torque(value, duration_ms)
-        return self.client.speed(value, duration_ms)
+    def _send_setpoint(
+        self, plan: MotionPlan, value: float, duration_ms: int | None = None
+    ) -> frames.Feedback:
+        """按计划类型下发一拍目标; 不指定 Duration 时写一个控制周期."""
+        return self._send_command(plan.mode, value, duration_ms)
+
+    def _send_command(self, mode: str, value: float, duration_ms: int | None = None) -> frames.Feedback:
+        duration = self.setpoint_ms if duration_ms is None else max(1, int(duration_ms))
+        if mode == "torque":
+            return self.client.torque(value, duration)
+        return self.client.speed(value, duration)
+
+    def _current_rpm(self) -> float | None:
+        try:
+            return self.client.indicator(IND_OUTPUT_RPM)
+        except DevkitError:
+            return None
 
     def _run_ramped(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float) -> None:
-        """速度/力矩模式: 每拍按斜坡下发目标值, 结束时先把目标缓降到 0."""
+        """速度/力矩模式: 运行段按斜坡下发, 运行时长结束后按实际转速缓停."""
         deadline = t0 + duration_s
         applied = report.ramp_applied_s or 0.0
         first = True
@@ -436,12 +541,12 @@ class MotionRunner:
                 if now >= deadline:
                     break
             next_t += self.period_s
-            value, phase = ramp_setpoint(plan.value, now - t0, duration_s, applied)
+            value, phase = ramp_in_setpoint(plan.value, now - t0, duration_s, applied)
             if phase != phase_prev:
                 phase_prev = phase
                 self.emit("ramp", phase=phase, target=plan.value, seconds=applied)
             remaining_ms = max(1, int(round((deadline - now) * 1000.0)))
-            feedback = self._send_setpoint(plan, value, remaining_ms)
+            feedback = self._send_setpoint(plan, value, min(remaining_ms, self.setpoint_ms))
             report.last_command = value
             if first:
                 report.feedback = feedback
@@ -450,17 +555,104 @@ class MotionRunner:
                 first = False
             sample = self._sample(self.clock() - t0)
             sample.command = value
+            sample.command_mode = plan.mode
             self._record(report, sample)
 
-        zero = self._send_setpoint(plan, 0.0, 1)
-        report.res_zero = zero.res_code
+        self._stop_from_current(report, plan, t0)
+
+    def _stop_from_current(self, report: MotionReport, plan: MotionPlan, t0: float) -> None:
+        """运行时长结束后缓停.
+
+        速度模式: 从实际转速按减速斜率把速度环目标降到 0.
+        力矩模式: 轴已转起来时切到速度环, 按同样的曲线刹车; 轴没转则只缓释放力矩.
+        """
+        rpm = self._current_rpm()
+        if rpm is None:
+            rpm = report.rpm_before_stop
+        if plan.mode == "speed":
+            start = rpm if rpm is not None else (report.last_command or 0.0)
+            self._decelerate_speed(report, plan, t0, start)
+            self._settle(report, t0)
+            return
+
+        if rpm is not None and abs(rpm) >= BRAKE_MIN_RPM:
+            self._decelerate_speed(report, plan, t0, rpm)
+            self._settle(report, t0)
+            return
+
+        start_torque = report.last_command or 0.0
+        report.decel_from_rpm = 0.0 if rpm is None else abs(rpm)
+        report.decel_s = max(0.0, plan.ramp_s)
+        self.emit("decel", mode="torque", seconds=report.decel_s, from_value=start_torque,
+                  from_rpm=report.decel_from_rpm, rate=0.0)
+        self._release_torque(report, t0, start_torque, report.decel_s)
+
+    def _decelerate_speed(self, report: MotionReport, plan: MotionPlan, t0: float, start_rpm: float) -> None:
+        """把速度环目标从实际转速按 S 形降到 0; 转速越高耗时越长."""
+        start_rpm = float(start_rpm)
+        report.decel_from_rpm = abs(start_rpm)
+        report.decel_s = decel_seconds(start_rpm, plan.ramp_s, plan.decel_rpm_s)
+        self.emit("decel", mode="speed", seconds=report.decel_s, from_value=start_rpm,
+                  from_rpm=report.decel_from_rpm, rate=plan.decel_rpm_s)
+
+        seconds = report.decel_s
+        t_start = self.clock()
+        next_t = t_start
+        while True:
+            now = self.clock()
+            elapsed = now - t_start
+            if elapsed >= seconds:
+                break
+            if next_t > now:
+                self.sleep(next_t - now)
+                now = self.clock()
+                elapsed = now - t_start
+                if elapsed >= seconds:
+                    break
+            next_t += self.period_s
+            value = start_rpm * (1.0 - smoothstep(elapsed / seconds))
+            self._send_command("speed", value)
+            report.last_command = value
+            sample = self._sample(self.clock() - t0)
+            sample.command = value
+            sample.command_mode = "speed"
+            self._record(report, sample)
+
+        zero = self._send_command("speed", 0.0)
         report.last_command = 0.0
+        report.res_zero = zero.res_code
         self.emit("settle", feedback=zero)
 
-        if plan.mode == "speed":
-            self._settle(report, plan, t0)
+    def _release_torque(self, report: MotionReport, t0: float, start_torque: float, seconds: float) -> None:
+        """轴未转时只把力矩指令缓释放到 0."""
+        t_start = self.clock()
+        next_t = t_start
+        while True:
+            now = self.clock()
+            elapsed = now - t_start
+            if elapsed >= seconds:
+                break
+            if next_t > now:
+                self.sleep(next_t - now)
+                now = self.clock()
+                elapsed = now - t_start
+                if elapsed >= seconds:
+                    break
+            next_t += self.period_s
+            value = float(start_torque) * (1.0 - smoothstep(elapsed / seconds))
+            self._send_command("torque", value)
+            report.last_command = value
+            sample = self._sample(self.clock() - t0)
+            sample.command = value
+            sample.command_mode = "torque"
+            self._record(report, sample)
 
-    def _settle(self, report: MotionReport, plan: MotionPlan, t0: float) -> None:
+        zero = self._send_command("torque", 0.0)
+        report.last_command = 0.0
+        report.res_zero = zero.res_code
+        self.emit("settle", feedback=zero)
+
+    def _settle(self, report: MotionReport, t0: float) -> None:
         """速度模式缓降到 0 后, 等输出轴真正停住再交回 finally 发 0x92.
 
         速度环跟随斜坡有滞后, 斜坡归零时轴可能还有几 RPM; 立刻断使能等于在残余
@@ -469,34 +661,18 @@ class MotionRunner:
         settle_until = self.clock() + SETTLE_MAX_S
         while self.clock() < settle_until:
             self.sleep(self.period_s)
-            self._send_setpoint(plan, 0.0, 1)
+            self._send_command("speed", 0.0)
             sample = self._sample(self.clock() - t0)
             sample.command = 0.0
+            sample.command_mode = "speed"
             self._record(report, sample)
             if sample.rpm is None or abs(sample.rpm) <= SETTLE_RPM:
                 break
 
-    def _ease_down(self, report: MotionReport, plan: MotionPlan) -> None:
-        """中断时在 0x92 之前把当前目标缓降到 0; 尽力而为, 不覆盖原错误."""
-        seconds = report.ramp_applied_s or 0.0
-        start = report.last_command or 0.0
-        if seconds <= 0 or start == 0.0:
-            return
-        t0 = self.clock()
+    def _ease_down(self, report: MotionReport, plan: MotionPlan, t0: float) -> None:
+        """中断时在 0x92 之前从当前转速缓停; 尽力而为, 不覆盖原错误."""
         try:
-            while True:
-                elapsed = self.clock() - t0
-                if elapsed >= seconds:
-                    break
-                value = start * (1.0 - smoothstep(elapsed / seconds))
-                remaining_ms = max(1, int(round((seconds - elapsed) * 1000.0)))
-                self._send_setpoint(plan, value, remaining_ms)
-                report.last_command = value
-                self.sleep(self.period_s)
-            zero = self._send_setpoint(plan, 0.0, 1)
-            report.res_zero = zero.res_code
-            report.last_command = 0.0
-            self.emit("settle", feedback=zero)
+            self._stop_from_current(report, plan, t0)
         except KeyboardInterrupt:
             self.emit("ease_down_aborted")
         except DevkitError as exc:

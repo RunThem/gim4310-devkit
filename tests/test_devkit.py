@@ -409,15 +409,27 @@ class CliSmokeTest(unittest.TestCase):
         self.assertIn("[结果] 正常", out)
         self.assertIn("0x91 启动: RES = 0x00", out)
         self.assertIn("0x92 停止: RES = 0x00", out)
-        self.assertIn("缓起停    0.5 s(受时长限制收窄到 0.15 s)", out)
+        self.assertIn("缓启动    0.30 s(按此需 0.50 s, 受运行时长限制)", out)
+        self.assertIn("缓停止    0.50 s", out)
+        self.assertIn("总耗时", out)
 
     def test_spin_ramp_flag(self):
         code, out, _, _ = self._run(["spin", "--rpm", "20", "--seconds", "0.4", "--ramp", "0.1"])
         self.assertEqual(code, 0, out)
-        self.assertIn("缓起停    0.1 s", out)
+        self.assertIn("缓启动    0.17 s(120 RPM/s)", out)
         code, out, _, _ = self._run(["spin", "--rpm", "20", "--seconds", "0.2", "--ramp", "0"])
         self.assertEqual(code, 0, out)
-        self.assertIn("缓起停    不缓", out)
+        self.assertIn("缓启动    不缓", out)
+
+    def test_spin_accel_rate(self):
+        code, out, _, _ = self._run(
+            ["spin", "--rpm", "120", "--seconds", "0.7", "--accel-rpm-s", "60", "--json"]
+        )
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["accel_rpm_s"], 60)
+        self.assertAlmostEqual(payload["ramp_target_s"], 2.0, places=6)  # 120 RPM / 60 RPM/s
+        self.assertAlmostEqual(payload["ramp_applied_s"], 0.7, places=6)  # 受运行时长截断
 
     def test_spin_json(self):
         code, out, _, _ = self._run(["spin", "--rpm", "30", "--seconds", "0.3", "--json"])
@@ -426,7 +438,11 @@ class CliSmokeTest(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["kind"], "spin")
         self.assertEqual(payload["ramp_s"], 0.5)
-        self.assertAlmostEqual(payload["ramp_applied_s"], 0.15, places=6)
+        self.assertAlmostEqual(payload["ramp_target_s"], 0.5, places=6)
+        self.assertAlmostEqual(payload["ramp_applied_s"], 0.3, places=6)
+        self.assertEqual(payload["accel_rpm_s"], 120)
+        self.assertAlmostEqual(payload["decel_s"], 0.5, places=6)
+        self.assertGreater(payload["total_s"], 0.3)
         self.assertEqual(payload["res"]["zero"], 0)
         self.assertEqual(payload["samples"][-1]["cmd"], 0.0)
 

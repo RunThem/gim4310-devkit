@@ -57,7 +57,7 @@
 | 启动 `0x91` | 立即执行最后一条控制指令 |
 | 控制帧 `0x93/0x94/0x95` | 未使能时也会被保存, 下次启动执行 |
 
-写配置, 校准, 升级, 使能与运动必须由用户在当前会话明确授权; CLI 的 `--run`/`--yes` 只是防误操作开关, 不构成授权.
+写配置, 校准, 升级, 使能与运动必须由用户在当前会话明确授权.
 
 ### 2.3 运动要求
 
@@ -143,7 +143,7 @@
 - 所有运动流程走 `devkit` (`python devkit.py spin|move|jog|torque` 或 `motion.MotionRunner`), 不手拼控制帧; 必须用 `finally` 停止.
 - 所有 `Duration` 显式赋值, 但不得把 Duration 当停车兜底.
 - 单位写进变量名 (`pos_rad`, `vel_rpm`, `torque_nm`, `temp_c`).
-- 测试与离线演练置位 `GIM_DEVKIT_NO_HARDWARE=1`.
+- 测试用 `tests/fake_drive.py` 的假电驱与假传输层, 不打开适配器.
 - 文档只保留当前成立的数据; 过程性叙述不写入.
 
 ### 9.1 标点 (强制)

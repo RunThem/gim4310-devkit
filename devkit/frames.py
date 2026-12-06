@@ -1,8 +1,7 @@
 """GIM 协议帧编解码([GIM §3.2], 表 4/5, §3.2.7).
 
 本模块是**纯函数层**: 负责把数值变成 8 字节帧, 把应答帧变回数值.
-它不知道总线的存在, 也不判断该不该发--是否允许发送由 `safety.py` /
-`transport.GuardedTransport` 决定.
+它不知道总线的存在, 也不判断该不该发.
 字节序: LSB(DATA0 为最低字节)[GIM 表 2].
 帧长: DLC = 8, 标准数据帧 [GIM 表 1].
 """
@@ -48,15 +47,6 @@ CMD_CLEAR_FAULT = 0xB3
 CMD_INDICATOR = 0xB4
 CMD_CALIBRATE = 0xB5
 CMD_UPGRADE = 0xC1
-
-# 纯查询命令(AGENTS §2.1 白名单)
-READ_ONLY_COMMANDS: dict[int, str] = {
-    CMD_VERSION: "获取版本",
-    CMD_FAULT: "获取异常",
-    CMD_READ_CONFIG: "获取配置项",
-    CMD_READ_PARAM: "获取参数项",
-    CMD_INDICATOR: "获取指标项",
-}
 
 # 应答中 RES 字节的位置--各命令不同, 取错位置会把载荷当响应码
 RES_INDEX: dict[int, int] = {
@@ -164,10 +154,7 @@ def encode_get_version() -> bytes:
 
 
 def encode_get_fault() -> bytes:
-    """`B2 00 00 00 00 00 00 00` [GIM §3.2.15].
-
-    协议未确认时由客户端换成 MIT 零力矩尾(`safety.with_mit_zero_tail`), 不在此处处理.
-    """
+    """`B2 00 00 00 00 00 00 00` [GIM §3.2.15]."""
     return make_frame(CMD_FAULT, 0, 0, 0, 0, 0, 0, 0)
 
 
@@ -188,7 +175,7 @@ def encode_read_indicator(ind_id: int) -> bytes:
     return make_frame(CMD_INDICATOR, ind_id, 0, 0, 0, 0, 0, 0)
 
 
-# --- 写入/控制帧编码(风险等级由 safety.py 裁决, 授权后可发送)-----------------
+# --- 写入/控制帧编码 ---------------------------------------------------------
 def encode_write_config(conf_type: int, conf_id: int, value: int | float) -> bytes:
     """修改配置项 [GIM §3.2.3]. 应答 RES 在 BYTE3."""
     if conf_type == CONFIG_FLOAT:

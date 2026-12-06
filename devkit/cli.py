@@ -592,6 +592,10 @@ def _print_report(args, report: MotionReport) -> int:
         label = "首拍反馈" if report.ramp_s else "指令反馈"
         print(f"  {label}  temp={fb.temp_c} C  pos={fb.pos_rad:+.5f} rad  speed={fb.speed_rad_s:+.4f} rad/s"
               f"(折算 {fb.speed_rpm:+.2f} RPM)  torque={torque}")
+    rpm_seen = any(s.rpm is not None for s in report.samples)
+    if report.kind == "torque" and report.executed and not report.error and rpm_seen and report.peak_rpm < 1.0:
+        print("  提示: 轴几乎没动. 可能被外部负载挡住, 或力矩低于减速箱静摩擦/电流环死区; "
+              "本机空载实测约 0.3 N·m 起转, 可用 0.2~0.3 s 短脉冲加大力矩再试.")
     if report.error:
         print(f"  !! {report.error}")
     if report.executed and not report.stopped_cleanly:
@@ -722,7 +726,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_jog = add("jog", cmd_motion, "相对当前位置转动(0x95)")
     _add_target_args(p_jog)
     p_torque = add("torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 默认 0.5 s 缓启动/缓停止")
-    p_torque.add_argument("--nm", type=float, required=True, help="目标力矩 N·m")
+    p_torque.add_argument("--nm", type=float, required=True,
+                          help="目标力矩 N·m; 0.1 N·m 量级常低于静摩擦只出力不转, 空载约 0.3 N·m 起转")
     p_torque.add_argument("--seconds", type=float, default=0.2, help="持续秒数(默认 0.2)")
     p_torque.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
                           help=f"缓启动/缓停止秒数(默认 {DEFAULT_RAMP_S:g}, 含在 --seconds 内; 0 = 不缓)")

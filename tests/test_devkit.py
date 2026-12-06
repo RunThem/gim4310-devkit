@@ -440,6 +440,12 @@ class CliSmokeTest(unittest.TestCase):
     def test_torque(self):
         code, out, _, _ = self._run(["torque", "--nm", "0.02", "--seconds", "0.2"])
         self.assertEqual(code, 0, out)
+        self.assertNotIn("轴几乎没动", out)
+
+    def test_torque_below_friction_prints_hint(self):
+        code, out, _, _ = self._run(["torque", "--nm", "0.001", "--seconds", "0.2", "--ramp", "0"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("轴几乎没动", out)
 
     def test_raw(self):
         code, out, _, _ = self._run(["raw", "--hex", "84 00 11 00 00 00 00 00"])

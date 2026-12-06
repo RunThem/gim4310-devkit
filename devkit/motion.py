@@ -274,6 +274,7 @@ class MotionRunner:
         )
 
     def plan_torque(self, torque_nm: float, seconds: float, *, ramp_s: float = DEFAULT_RAMP_S) -> MotionPlan:
+        """力矩模式: 空载时轴会持续加速; 0.1 N·m 量级常低于本机空载静摩擦, 只出力不转."""
         torque_nm = self._finite(torque_nm, "力矩")
         seconds = self._check_seconds(seconds)
         ramp_s = self._check_ramp(ramp_s)

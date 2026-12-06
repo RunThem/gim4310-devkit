@@ -250,6 +250,29 @@ def open_link(args):
 
 
 # --- 子命令: 只读 --------------------------------------------------------------
+def _torque_limit_reading(readings: list[Reading]) -> Reading | None:
+    """由 `0x01` 额定电流, `01/0x03` 转矩常数与 `0x11` 减速比推出力矩指令上限.
+
+    电驱按 `I = T / (Kt × GR)` 折算, 所需电流超过 `0x01` 的指令被静默拒绝: 电驱完全
+    不动, `RES` 仍是 `0x00`, 见 docs/05 §1.
+    """
+    values = {r.key: r.value for r in readings if r.ok}
+    rated_a = values.get("config.00.01")
+    kt = values.get("config.01.03")
+    ratio = values.get("config.00.11")
+    numbers = (rated_a, kt, ratio)
+    if not all(isinstance(v, (int, float)) for v in numbers) or float(kt) <= 0 or float(ratio) <= 0:
+        return None
+    return Reading(
+        key="derived.torque_limit_nm",
+        name="力矩指令上限",
+        value=round(float(rated_a) * float(kt) * float(ratio), 3),
+        unit="N·m",
+        exchange=Exchange("derived", b""),
+        note="0x01 × Kt × 0x11; 超过会被静默拒绝",
+    )
+
+
 def _output_limit_reading(readings: list[Reading]) -> Reading | None:
     """由 `0x02` 最大转速与 `0x11` 减速比推出输出轴转速上限.
 
@@ -273,11 +296,16 @@ def _output_limit_reading(readings: list[Reading]) -> Reading | None:
 def cmd_status(args) -> int:
     with open_link(args) as client:
         readings = client.snapshot(full=args.full)
-    limit = _output_limit_reading(readings)
-    if limit is not None:
+    for derive, anchor in (
+        (_output_limit_reading, "config.00.11"),
+        (_torque_limit_reading, "config.01.03"),
+    ):
+        extra = derive(readings)
+        if extra is None:
+            continue
         keys = [r.key for r in readings]
-        at = keys.index("config.00.11") + 1 if "config.00.11" in keys else len(readings)
-        readings = readings[:at] + [limit] + readings[at:]
+        at = keys.index(anchor) + 1 if anchor in keys else len(readings)
+        readings = readings[:at] + [extra] + readings[at:]
     return print_readings_result(args, readings)
 
 

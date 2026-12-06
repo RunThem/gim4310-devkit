@@ -409,6 +409,15 @@ class CliSmokeTest(unittest.TestCase):
         self.assertIn("[结果] 正常", out)
         self.assertIn("0x91 启动: RES = 0x00", out)
         self.assertIn("0x92 停止: RES = 0x00", out)
+        self.assertIn("缓起停    0.5 s(受时长限制收窄到 0.15 s)", out)
+
+    def test_spin_ramp_flag(self):
+        code, out, _, _ = self._run(["spin", "--rpm", "20", "--seconds", "0.4", "--ramp", "0.1"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("缓起停    0.1 s", out)
+        code, out, _, _ = self._run(["spin", "--rpm", "20", "--seconds", "0.2", "--ramp", "0"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("缓起停    不缓", out)
 
     def test_spin_json(self):
         code, out, _, _ = self._run(["spin", "--rpm", "30", "--seconds", "0.3", "--json"])
@@ -416,6 +425,10 @@ class CliSmokeTest(unittest.TestCase):
         payload = json.loads(out)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["kind"], "spin")
+        self.assertEqual(payload["ramp_s"], 0.5)
+        self.assertAlmostEqual(payload["ramp_applied_s"], 0.15, places=6)
+        self.assertEqual(payload["res"]["zero"], 0)
+        self.assertEqual(payload["samples"][-1]["cmd"], 0.0)
 
     def test_move_and_jog(self):
         code, out, _, _ = self._run(["move", "--rad", "0.5", "--seconds", "0.3"])

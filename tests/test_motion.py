@@ -17,7 +17,7 @@ import unittest
 from devkit import frames
 from devkit.client import GimClient
 from devkit.errors import ConfigError, ResponseError
-from devkit.motion import MIN_MOVE_S, MotionRunner
+from devkit.motion import MIN_MOVE_S, MotionRunner, ramp_setpoint, smoothstep
 
 from tests.fake_drive import FakeTransport, MockGimDrive
 
@@ -135,6 +135,111 @@ class EnableSequenceTest(unittest.TestCase):
         self.assertEqual(tail[0], frames.CMD_STOP)
         self.assertNotIn(0x94, tail)
         self.assertEqual(tail[-1], 0xB2)  # 复检异常
+        self.assertFalse(drive.enabled)
+        client.close()
+
+
+class RampTest(unittest.TestCase):
+    """速度/力矩模式的缓启动/缓停止: 自由放置的电机不能在起停时被阶跃."""
+
+    def _commands(self, report) -> list[float]:
+        return [s.command for s in report.samples if s.command is not None]
+
+    def test_ramp_shape_is_symmetric_and_clamped(self) -> None:
+        self.assertEqual(smoothstep(0.0), 0.0)
+        self.assertEqual(smoothstep(1.0), 1.0)
+        self.assertAlmostEqual(smoothstep(0.5), 0.5, places=9)
+        self.assertAlmostEqual(ramp_setpoint(60, 0.0, 1.0, 0.2)[0], 0.0, places=6)
+        self.assertAlmostEqual(ramp_setpoint(60, 0.1, 1.0, 0.2)[0], 30.0, places=6)
+        self.assertAlmostEqual(ramp_setpoint(60, 0.5, 1.0, 0.2)[0], 60.0, places=6)
+        self.assertAlmostEqual(ramp_setpoint(60, 1.0, 1.0, 0.2)[0], 0.0, places=6)
+        self.assertAlmostEqual(ramp_setpoint(-60, 0.1, 1.0, 0.2)[0], -30.0, places=6)
+        # 时长不足两倍斜坡: 两端各压缩到 时长/2, 没有保持段
+        self.assertAlmostEqual(ramp_setpoint(60, 0.05, 0.2, 5)[0], 30.0, places=6)
+        # ramp = 0: 全程目标值
+        self.assertEqual(ramp_setpoint(60, 0.5, 1.0, 0), (60, "cruise"))
+
+    def _last_control_before_stop(self, client) -> bytes:
+        sent = [bytes(f.data) for f in client._transport.sent]
+        stop_index = [f[0] for f in sent].index(frames.CMD_STOP)
+        return next(
+            f for f in reversed(sent[:stop_index]) if f[0] in (frames.CMD_SPEED, frames.CMD_TORQUE)
+        )
+
+    def test_speed_ramp_goes_up_holds_and_comes_back_to_zero(self) -> None:
+        drive, runner, client = make_runner()
+        report = runner.run(runner.plan_spin(60, 1.0, ramp_s=0.2))
+        self.assertTrue(report.ok, report.error)
+        self.assertEqual(report.ramp_s, 0.2)
+        self.assertAlmostEqual(report.ramp_applied_s or 0.0, 0.2, places=6)
+
+        cmds = self._commands(report)
+        self.assertGreater(len(cmds), 10)
+        self.assertLess(abs(cmds[0]), 0.5)            # 第一拍从 0 起步
+        self.assertAlmostEqual(max(cmds), 60.0, delta=0.1)
+        self.assertAlmostEqual(cmds[-1], 0.0, places=6)
+
+        peak = cmds.index(max(cmds))
+        for i in range(peak):
+            self.assertLessEqual(cmds[i], cmds[i + 1] + 1e-6)
+        for i in range(peak, len(cmds) - 1):
+            self.assertGreaterEqual(cmds[i] + 1e-6, cmds[i + 1])
+
+        last = self._last_control_before_stop(client)
+        self.assertEqual(struct.unpack("<f", last[1:5])[0], 0.0)
+        self.assertIsNotNone(report.rpm_before_stop)
+        self.assertLessEqual(abs(report.rpm_before_stop), 1.0)  # 停住后才发 0x92
+        self.assertFalse(drive.enabled)
+        client.close()
+
+    def test_torque_ramp_reaches_target_and_returns_to_zero(self) -> None:
+        drive, runner, client = make_runner()
+        report = runner.run(runner.plan_torque(0.1, 0.5, ramp_s=0.1))
+        self.assertTrue(report.ok, report.error)
+        cmds = self._commands(report)
+        self.assertAlmostEqual(max(cmds), 0.1, delta=1e-4)
+        self.assertLess(abs(cmds[-1]), 0.01)  # 最后一拍已接近 0
+        self.assertEqual(struct.unpack("<f", self._last_control_before_stop(client)[1:5])[0], 0.0)
+        self.assertFalse(drive.enabled)
+        client.close()
+
+    def test_ramp_is_clamped_to_half_duration(self) -> None:
+        _, runner, client = make_runner()
+        report = runner.run(runner.plan_spin(30, 0.2, ramp_s=5))
+        self.assertTrue(report.ok, report.error)
+        self.assertAlmostEqual(report.ramp_applied_s or 0.0, 0.1, places=6)
+        client.close()
+
+    def test_zero_ramp_keeps_step(self) -> None:
+        _, runner, client = make_runner()
+        report = runner.run(runner.plan_spin(20, 0.3, ramp_s=0))
+        self.assertTrue(report.ok, report.error)
+        self.assertEqual(report.ramp_s, 0.0)
+        self.assertEqual(report.ramp_applied_s, 0.0)
+        self.assertAlmostEqual(self._commands(report)[0], 20.0, places=6)  # 首拍就是目标
+        client.close()
+
+    def test_negative_ramp_is_rejected(self) -> None:
+        _, runner, _ = make_runner()
+        with self.assertRaises(ConfigError):
+            runner.plan_spin(20, 1.0, ramp_s=-0.1)
+        with self.assertRaises(ConfigError):
+            runner.plan_torque(0.1, 1.0, ramp_s=float("nan"))
+
+    def test_keyboard_interrupt_mid_ramp_eases_down_before_stop(self) -> None:
+        drive, runner, client = make_runner()
+
+        def interrupt(kind: str, payload: dict) -> None:
+            if kind == "sample" and (payload["sample"].command or 0.0) > 5.0:
+                raise KeyboardInterrupt
+
+        runner.on_event = interrupt
+        report = runner.run(runner.plan_spin(40, 1.0, ramp_s=0.2))
+        self.assertIn("中断", report.error)
+        self.assertEqual(report.res_zero, 0)
+        last = self._last_control_before_stop(client)
+        self.assertEqual(struct.unpack("<f", last[1:5])[0], 0.0)
+        self.assertEqual(report.stop_res, [0])
         self.assertFalse(drive.enabled)
         client.close()
 

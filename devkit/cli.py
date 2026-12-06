@@ -4,7 +4,8 @@
 没有授权开关, 没有模拟器, 也没有 dry-run.
 
 运动类命令(spin/move/jog/torque)走 `motion.MotionRunner`: 启动前速度 0 覆盖残留指令,
-`finally` 里无条件停止. `raw` 直接发送任意 8 字节帧.
+`finally` 里无条件停止. 速度与力矩模式默认带缓启动/缓停止(`--ramp` 调整, `0` 关闭),
+避免自由放置的电机在起停时抽搐. `raw` 直接发送任意 8 字节帧.
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ from .models import (
     config_spec,
     param_spec,
 )
-from .motion import DEFAULT_CRUISE_RPM, MotionPlan, MotionReport, MotionRunner
+from .motion import DEFAULT_CRUISE_RPM, DEFAULT_RAMP_S, MotionPlan, MotionReport, MotionRunner
 from .transport import CanTransport
 
 EXIT_OK = 0
@@ -481,9 +482,9 @@ def _target_rad(args) -> float:
 
 def _build_plan(args, runner: MotionRunner) -> MotionPlan:
     if args.command == "spin":
-        return runner.plan_spin(args.rpm, args.seconds)
+        return runner.plan_spin(args.rpm, args.seconds, ramp_s=args.ramp)
     if args.command == "torque":
-        return runner.plan_torque(args.nm, args.seconds)
+        return runner.plan_torque(args.nm, args.seconds, ramp_s=args.ramp)
     return runner.plan_move(
         _target_rad(args),
         relative=args.command == "jog",
@@ -526,6 +527,18 @@ def _make_printer(args):
             else:
                 say(f"  指令应答: RES = 0x{fb.res_code:02X}  反馈 temp={fb.temp_c} C pos={fb.pos_rad:+.4f} rad "
                     f"speed={fb.speed_rad_s:+.3f} rad/s torque={fb.torque_nm:+.4f} N·m")
+        elif kind == "ramp":
+            phase = payload["phase"]
+            if phase == "ramp_up":
+                say(f"  缓启动 {payload['seconds']:g} s: 0 -> {payload['target']:g}")
+            elif phase == "ramp_down":
+                say(f"  缓停止 {payload['seconds']:g} s: {payload['target']:g} -> 0")
+        elif kind == "settle":
+            fb = payload["feedback"]
+            what = "0x93 力矩" if fb.command == frames.CMD_TORQUE else "0x94 速度"
+            say(f"  {what} 回零: RES = 0x{fb.res_code:02X}")
+        elif kind == "ease_down_aborted":
+            say("  缓停止被二次中断, 直接发停止帧")
         elif kind == "sample":
             sample = payload["sample"]
             line = LIVE_FORMAT % (sample.t, sample.rpm or 0.0, sample.angle_rad or 0.0,
@@ -553,7 +566,14 @@ def _print_report(args, report: MotionReport) -> int:
         print(json.dumps(report.to_dict(), ensure_ascii=False))
         return code
     print(f"\n[结果] {'正常' if report.ok else '需关注'}")
-    print(f"  响应码    启动 {_res(report.res_start)} / 速度 0 保持 {_res(report.res_hold)} / 指令 {_res(report.res_command)}")
+    zero = "" if report.ramp_s is None else f" / 回零 {_res(report.res_zero)}"
+    print(f"  响应码    启动 {_res(report.res_start)} / 速度 0 保持 {_res(report.res_hold)} / "
+          f"指令 {_res(report.res_command)}{zero}")
+    if report.ramp_s is not None:
+        applied = report.ramp_applied_s or 0.0
+        note = "" if applied == report.ramp_s else f"(受时长限制收窄到 {applied:g} s)"
+        text = "不缓" if report.ramp_s <= 0 else f"{report.ramp_s:g} s{note}"
+        print(f"  缓起停    {text}")
     stop_text = ", ".join("无应答" if res < 0 else f"0x{res:02X}" for res in report.stop_res) or "-"
     rpm_before = "-" if report.rpm_before_stop is None else f"{report.rpm_before_stop:.2f} RPM"
     rpm_after = "-" if report.rpm_after_stop is None else f"{report.rpm_after_stop:.2f} RPM"
@@ -569,7 +589,8 @@ def _print_report(args, report: MotionReport) -> int:
     fb = report.feedback
     if fb is not None and report.res_command == 0:
         torque = "不换算" if fb.torque_nm is None else f"{fb.torque_nm:+.4f} N·m"
-        print(f"  指令反馈  temp={fb.temp_c} C  pos={fb.pos_rad:+.5f} rad  speed={fb.speed_rad_s:+.4f} rad/s"
+        label = "首拍反馈" if report.ramp_s else "指令反馈"
+        print(f"  {label}  temp={fb.temp_c} C  pos={fb.pos_rad:+.5f} rad  speed={fb.speed_rad_s:+.4f} rad/s"
               f"(折算 {fb.speed_rpm:+.2f} RPM)  torque={torque}")
     if report.error:
         print(f"  !! {report.error}")
@@ -618,7 +639,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python devkit.py status                        # 只读体检(出厂默认 ID 1 / 500k / PCAN_USBBUS1)\n"
             "  python devkit.py config get gear               # 别名读配置项(0x11 减速比)\n"
             "  python devkit.py config set 0x02 3000          # 改配置项\n"
-            "  python devkit.py spin --rpm 30 --seconds 2     # 速度模式\n"
+            "  python devkit.py spin --rpm 30 --seconds 2     # 速度模式(默认 0.5 s 缓启动/缓停止)\n"
+            "  python devkit.py spin --rpm 30 --seconds 2 --ramp 0   # 关闭缓起停(仅台架)\n"
             "  python devkit.py jog --deg 15                  # 相对当前位置转 15 度\n"
             "  python devkit.py move --rad 1.5                # 到绝对位置 1.5 rad(多圈)\n"
             "  python devkit.py torque --nm 0.05 --seconds 0.2\n"
@@ -689,17 +711,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_raw.add_argument("--hex", type=_hex_bytes, required=True, help="8 字节十六进制帧")
 
     # 运动
-    p_spin = add("spin", cmd_motion, "速度模式运行(0x94)")
+    p_spin = add("spin", cmd_motion, "速度模式运行(0x94); 默认 0.5 s 缓启动/缓停止")
     p_spin.add_argument("--rpm", type=float, required=True, help="目标输出轴转速, 负值为反转")
     p_spin.add_argument("--seconds", type=float, required=True, help="持续秒数")
+    p_spin.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
+                        help=f"缓启动/缓停止秒数(默认 {DEFAULT_RAMP_S:g}, 含在 --seconds 内; 0 = 不缓)")
     p_spin.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
     p_move = add("move", cmd_motion, "到绝对位置(0x95)")
     _add_target_args(p_move)
     p_jog = add("jog", cmd_motion, "相对当前位置转动(0x95)")
     _add_target_args(p_jog)
-    p_torque = add("torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速")
+    p_torque = add("torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 默认 0.5 s 缓启动/缓停止")
     p_torque.add_argument("--nm", type=float, required=True, help="目标力矩 N·m")
     p_torque.add_argument("--seconds", type=float, default=0.2, help="持续秒数(默认 0.2)")
+    p_torque.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
+                          help=f"缓启动/缓停止秒数(默认 {DEFAULT_RAMP_S:g}, 含在 --seconds 内; 0 = 不缓)")
     p_torque.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
 
     return parser

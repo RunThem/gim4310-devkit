@@ -15,7 +15,8 @@
                 motor.stop()
 
 命令直接发送: 客户端不做风险分级, 不施加限值, 也不做协议闸门. 运动类命令建议走
-`motion.MotionRunner`, 它会在 `finally` 里补发停止帧.
+`motion.MotionRunner`, 它会在 `finally` 里补发停止帧, 并把速度/力矩目标按斜坡缓启动,
+缓停止; 直接调用 `client.speed`/`client.torque` 是阶跃命令, 不适合自由放置的电机.
 """
 
 from __future__ import annotations

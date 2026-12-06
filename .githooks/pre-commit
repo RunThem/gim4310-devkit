@@ -10,18 +10,20 @@
 # - 只检查暂存区, 不改写. 改写是显式动作 (--fix), 由人决定后执行;
 #   钩子静默重写工作区会让人不知道发生了什么, 也容易把未暂存的改动卷进来.
 # - 只查本次提交涉及的文件, 不做全仓库扫描, 提交才快.
-# - 找不到 python 解释器时放行并告警, 而不是阻塞提交: 环境问题不该伪装成代码问题.
+# - 选解释器前先实际执行一次: Windows 上 command -v python3 会命中应用商店别名,
+#   该别名存在但执行失败, 直接 exec 会让提交静默失败 (退出码 1, 无输出).
+# - 找不到可用解释器时放行并告警, 而不是阻塞提交: 环境问题不该伪装成代码问题.
 
 set -u
 
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$repo_root" || exit 0
 
-for candidate in python3 python py; do
-    if command -v "$candidate" >/dev/null 2>&1; then
+for candidate in python python3 py; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "" >/dev/null 2>&1; then
         exec "$candidate" tools/check_punctuation.py --staged
     fi
 done
 
-echo "[punctuation] 警告: 未找到 python 解释器, 跳过标点检查" >&2
+echo "[punctuation] 警告: 未找到可用的 python 解释器, 跳过标点检查" >&2
 exit 0

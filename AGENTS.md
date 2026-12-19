@@ -160,3 +160,17 @@ python tools/check_punctuation.py --all        # 全仓库, 违规退出码 1
 python tools/check_punctuation.py --all --fix  # 替换标点 + 补空格
 python -m unittest discover -s tests           # 离线测试
 ```
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as local markdown files under `.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage role label strings, unchanged. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: `GLOSSARY.md` at the repo root and ADRs in `docs/adr/`. See `docs/agents/domain.md`.

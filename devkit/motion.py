@@ -19,6 +19,22 @@ Duration 到期不停车, `0x97` 中止也不停车.
   速度环按同样的曲线刹车, 轴没转则只把力矩缓释放到 0.
 - 速度模式最后保持 0 直到输出轴停住(最多 SETTLE_MAX_S), 之后才发 `0x92`.
 
+零重力漂浮模式 (`float`) 是主机侧实现的自由转动: 待机和手拨期间只发
+`0x93` 力矩 0 (零 Iq, 无电磁阻力, 只剩减速器摩擦); 检测到拨动后继续无力矩跟随,
+等检测到拨动力消失 (转速从峰值回落) 后, 继续在 `0x93` 力矩模式下输出很小的
+缓降力矩 (摩擦前馈 + 小 P 修正, 斜率限制), 按 `--decay-rpm-s` 参考斜率主动缓降,
+停到低速后回到无力矩待机, 可以再次拨动. 手在缓降中途重新介入时, 转速偏离缓降
+参考超过阈值就把力矩缓释到 0 并退回无力矩, 不跟手对抗. 全程不切 `0x94` 速度模式,
+避免模式切换时的插值与速度环积分顿挫.
+
+稳速抗扰模式 (`hold`) 是另一套主动速度保持: 使能后每拍读输出轴转速
+`0xB4/0x14`, 以"实测转速向 0 偏移一个小步长"作为 `0x94` 目标速度. 实测手拨时
+电驱速度环会加大电流对抗外力, 输出轴近乎拨不动, 松手后按 `--decay-rpm-s` 缓降.
+当 `|Iq|` 达到 `--resist-iq-a` 时暂停缓降偏置 (目标改为实测转速), 避免手顶住时
+速度环固定误差让积分把电流持续顶高; `--decay-rpm-s 0` 为纯速度保持.
+
+两种模式退出时 (时长到或 Ctrl-C) 都按普通速度模式缓停到 0 再发 `0x92`.
+
 位置模式由电驱自己生成运动曲线, 不再叠加斜坡.
 
 每拍速度/力矩目标的 `Duration` 只写一个控制周期, 不写整段剩余时长. 电驱把
@@ -60,6 +76,39 @@ DEFAULT_RAMP_S = 0.5
 DEFAULT_ACCEL_RPM_S = 120.0
 #: 默认减速斜率(RPM/s): 缓停止时长 >= 实际转速 / 该值; 0 表示只用 ramp 固定时长
 DEFAULT_DECEL_RPM_S = 120.0
+#: 稳速抗扰模式: 松手后目标速度的默认缓降斜率(RPM/s)与控制频率(Hz)
+DEFAULT_HOLD_DECAY_RPM_S = 20.0
+DEFAULT_HOLD_HZ = 50.0
+#: 稳速抗扰模式: 实测转速低于该值直接给 0, 避免低速噪声让速度环抖动
+HOLD_STOP_RPM = 0.5
+#: 稳速抗扰模式: 单拍时间差上限, 防止调度卡顿后一步把目标降太多
+HOLD_DT_MAX_S = 0.25
+#: 稳速抗扰模式: |Iq| 达到该值视为手在对抗, 暂停缓降偏置 (A); 0 表示不暂停
+DEFAULT_HOLD_PAUSE_IQ_A = 1.0
+#: 零重力漂浮模式: 待机/手拨时 0x93 保持 0 N·m, 松手后主动缓降的默认斜率与控制频率
+DEFAULT_FLOAT_DECAY_RPM_S = 5.0
+DEFAULT_FLOAT_HZ = 100.0
+#: 零重力漂浮模式状态机阈值(RPM): 3 点中值滤波后的起拨, 停住, 松手回落, 手介入偏差
+FLOAT_START_RPM = 1.0
+FLOAT_STOP_RPM = 0.5
+FLOAT_RELEASE_DROP_RPM = 2.5
+FLOAT_RELEASE_EPS_RPM = 0.2
+FLOAT_RELEASE_DECLINE_SAMPLES = 2
+FLOAT_RELEASE_ERROR_RPM = 4.0
+FLOAT_INTERFERE_SAMPLES = 2
+FLOAT_ERROR_MIN_REF_RPM = 5.0
+#: 进入缓降后的建立拍数(100 Hz 下 8 拍 = 80 ms)
+FLOAT_DECAY_GRACE_SAMPLES = 8
+#: 手介入后回到无力矩, 速度从最低点回升该值或稳定该拍数后才重新允许松手判定
+FLOAT_REARM_RISE_RPM = 2.0
+FLOAT_PLATEAU_EPS_RPM = 0.25
+FLOAT_PLATEAU_SAMPLES = 3
+#: 0x93 力矩缓降: 摩擦前馈(N·m), 速度误差修正(N·m/RPM), 力矩上限与斜率(N·m/s)
+#: 实测 50 RPM 附近零斜率约 0.08 N·m, 0.02 N·m 约对应 30 RPM/s, 纹波约 0.5 RPM
+FLOAT_DECAY_FF_NM = 0.068
+FLOAT_DECAY_KP_NM_PER_RPM = 0.005
+FLOAT_DECAY_MAX_TORQUE_NM = 0.15
+FLOAT_TORQUE_SLEW_NM_PER_S = 4.0
 #: 力矩模式下转速高于该值才切到速度环刹车, 否则只缓释放力矩
 BRAKE_MIN_RPM = 5.0
 #: 缓降到 0 后等输出轴真正停住的上限与判定阈值(速度模式)
@@ -119,11 +168,239 @@ def decel_seconds(speed_rpm: float, ramp_s: float, decel_rpm_s: float) -> float:
     return max(float(ramp_s), abs(float(speed_rpm)) / float(decel_rpm_s))
 
 
+def hold_target(
+    measured_rpm: float,
+    decay_rpm_s: float,
+    dt_s: float,
+    max_rpm: float | None = None,
+    iq_a: float | None = None,
+    pause_iq_a: float | None = None,
+) -> float:
+    """稳速抗扰模式的下一拍速度目标: 从实测转速向 0 偏移 `decay_rpm_s * dt`.
+
+    `decay_rpm_s` = 0 时目标就是实测转速, 即纯速度保持. 当给出 `pause_iq_a` > 0
+    且 `|iq_a|` 达到该值时, 视为手正在对抗, 目标直接取实测转速, 暂停缓降偏置以免
+    速度环固定误差让积分把电流持续顶高. 低于 HOLD_STOP_RPM 直接给 0, 可用
+    `max_rpm` 钳制, 防止超过 `0x02`/`0x11` 的输出转速上限.
+    """
+    measured = float(measured_rpm)
+    if not math.isfinite(measured):
+        measured = 0.0
+    if abs(measured) <= HOLD_STOP_RPM:
+        target = 0.0
+    elif decay_rpm_s <= 0 or dt_s <= 0:
+        target = measured
+    elif (
+        pause_iq_a is not None
+        and pause_iq_a > 0
+        and iq_a is not None
+        and abs(float(iq_a)) >= float(pause_iq_a)
+    ):
+        target = measured
+    else:
+        step = max(0.0, float(decay_rpm_s) * max(0.0, float(dt_s)))
+        target = measured - math.copysign(min(step, abs(measured)), measured)
+    if max_rpm is not None:
+        limit = abs(float(max_rpm))
+        target = max(-limit, min(limit, target))
+    return target
+
+
+class FloatController:
+    """零重力漂浮状态机: 全程 0x93 力矩模式, 待机/手拨无力矩, 松手后力矩缓降.
+
+    `0xB4/0x14` 静止时有偶发单点尖峰(实测约 +-1.4 RPM), 所以状态判断使用 3 点
+    中值滤波后的转速; 原始转速只用于报告.
+
+    - idle: 输出 0x93 力矩 0; 滤波后 |rpm| 达到 FLOAT_START_RPM 进入 driven.
+    - driven: 仍输出力矩 0, 跟踪滤波转速幅值峰值; 从峰值回落 FLOAT_RELEASE_DROP_RPM
+      且连续下降 FLOAT_RELEASE_DECLINE_SAMPLES 拍, 视为手已松开, 以当前转速
+      (外推半拍补偿滤波与总线延迟) 为起点进入 decay.
+    - decay: 以 ref_rpm 按 decay_rpm_s 递减作为速度参考, 输出 `0x93` 力矩:
+      `方向 * (FLOAT_DECAY_FF_NM + KP * (ref - rpm))`, 并做幅值与斜率限制.
+      力矩很小, 手可以轻松盖过; 过了建立期后速度偏离参考超过阈值连续两拍视为手
+      介入, 进入 free 并把力矩斜率释放到 0; 滤波转速低于 FLOAT_STOP_RPM 回 idle.
+    - free: 手介入后的无力矩跟随; 速度从最低点回升 FLOAT_REARM_RISE_RPM 或稳定
+      FLOAT_PLATEAU_SAMPLES 拍后重新进入 driven, 否则回到 idle 前一直保持力矩 0,
+      避免手还在拖着减速时被误判为松手而反复进入缓降.
+    """
+
+    def __init__(self) -> None:
+        self.state = "idle"
+        self.ref_rpm = 0.0
+        self.peak_mag = 0.0
+        self.peak_sign = 0
+        self.filtered_rpm = 0.0
+        self.min_mag = 0.0
+        self.torque_cmd = 0.0
+        self._hist: list[float] = []
+        self._prev_raw: float | None = None
+        self._prev_mag: float | None = None
+        self._decline_count = 0
+        self._interfere_count = 0
+        self._decay_ticks = 0
+        self._plateau_count = 0
+        self._prev_post_mag: float | None = None
+
+    def _set_driven(self, rpm: float) -> None:
+        self.state = "driven"
+        self.peak_mag = abs(rpm)
+        self.peak_sign = 1 if rpm > 0 else (-1 if rpm < 0 else 0)
+        self._decline_count = 0
+        self._interfere_count = 0
+        self._plateau_count = 0
+        self._prev_post_mag = None
+
+    def _set_free(self, mag: float) -> None:
+        self.state = "free"
+        self.min_mag = mag
+        self._plateau_count = 0
+        self._prev_post_mag = mag
+        self._decline_count = 0
+        self._interfere_count = 0
+        self.ref_rpm = 0.0
+
+    def _median3(self) -> float:
+        values = sorted(self._hist)
+        return values[len(values) // 2]
+
+    def step(
+        self,
+        measured_rpm: float,
+        dt_s: float,
+        decay_rpm_s: float,
+        max_rpm: float | None = None,
+    ) -> tuple[str, float]:
+        """推进一拍, 返回 (控制模式 "torque", 目标力矩 N·m)."""
+        measured = float(measured_rpm)
+        if not math.isfinite(measured):
+            measured = 0.0
+        dt = max(0.0, float(dt_s))
+        prev_raw = self._prev_raw
+        self._prev_raw = measured
+        self._hist.append(measured)
+        if len(self._hist) > 3:
+            self._hist.pop(0)
+        if len(self._hist) < 3:
+            return "torque", 0.0
+
+        filtered = self._median3()
+        self.filtered_rpm = filtered
+        mag = abs(filtered)
+        sign = 1 if filtered > 0 else (-1 if filtered < 0 else 0)
+        decay_step = max(0.0, float(decay_rpm_s) * dt)
+
+        if self.state == "idle":
+            if mag >= FLOAT_START_RPM:
+                self._set_driven(filtered)
+        elif self.state == "driven":
+            if mag <= FLOAT_STOP_RPM:
+                self.state = "idle"
+                self.peak_mag = 0.0
+                self.peak_sign = 0
+                self._decline_count = 0
+            elif sign and sign != self.peak_sign:
+                self._set_driven(filtered)
+            else:
+                if mag > self.peak_mag:
+                    self.peak_mag = mag
+                    self.peak_sign = sign or self.peak_sign
+                if self._prev_mag is not None:
+                    if mag <= self._prev_mag - FLOAT_RELEASE_EPS_RPM:
+                        self._decline_count += 1
+                    elif mag >= self._prev_mag + FLOAT_RELEASE_EPS_RPM:
+                        self._decline_count = 0
+                if (
+                    self.peak_mag - mag >= FLOAT_RELEASE_DROP_RPM
+                    and self._decline_count >= FLOAT_RELEASE_DECLINE_SAMPLES
+                ):
+                    self.state = "decay"
+                    ref = measured
+                    if prev_raw is not None:
+                        ref = measured + 0.5 * (measured - prev_raw)
+                    self.ref_rpm = ref
+                    self._interfere_count = 0
+                    self._decay_ticks = 0
+        elif self.state == "decay":
+            self._decay_ticks += 1
+            if mag <= FLOAT_STOP_RPM:
+                self.state = "idle"
+                self.ref_rpm = 0.0
+                self._interfere_count = 0
+            else:
+                tolerance = max(FLOAT_RELEASE_ERROR_RPM, 3.0 * decay_step)
+                speed_far = (
+                    self._decay_ticks > FLOAT_DECAY_GRACE_SAMPLES
+                    and abs(self.ref_rpm) >= FLOAT_ERROR_MIN_REF_RPM
+                    and abs(measured - self.ref_rpm) > tolerance
+                )
+                if speed_far:
+                    self._interfere_count += 1
+                    if self._interfere_count >= FLOAT_INTERFERE_SAMPLES:
+                        self._set_free(mag)
+                else:
+                    self._interfere_count = 0
+        elif self.state == "free":
+            if mag <= FLOAT_STOP_RPM:
+                self.state = "idle"
+                self.min_mag = 0.0
+                self._plateau_count = 0
+                self._prev_post_mag = None
+            else:
+                if mag < self.min_mag:
+                    self.min_mag = mag
+                if (
+                    self._prev_post_mag is not None
+                    and abs(mag - self._prev_post_mag) <= FLOAT_PLATEAU_EPS_RPM
+                ):
+                    self._plateau_count += 1
+                else:
+                    self._plateau_count = 0
+                self._prev_post_mag = mag
+                if (
+                    mag >= self.min_mag + FLOAT_REARM_RISE_RPM
+                    or self._plateau_count >= FLOAT_PLATEAU_SAMPLES
+                ):
+                    self._set_driven(filtered)
+
+        self._prev_mag = mag
+        desired = 0.0
+        if self.state == "decay":
+            if self.ref_rpm > decay_step:
+                self.ref_rpm -= decay_step
+            elif self.ref_rpm < -decay_step:
+                self.ref_rpm += decay_step
+            else:
+                self.ref_rpm = 0.0
+            if max_rpm is not None:
+                limit = abs(float(max_rpm))
+                self.ref_rpm = max(-limit, min(limit, self.ref_rpm))
+            if self.ref_rpm != 0:
+                direction = 1.0 if self.ref_rpm > 0 else -1.0
+                error = direction * (self.ref_rpm - filtered)
+                mag_t = (
+                    FLOAT_DECAY_FF_NM + FLOAT_DECAY_KP_NM_PER_RPM * error
+                )
+                mag_t = max(
+                    -FLOAT_DECAY_MAX_TORQUE_NM,
+                    min(FLOAT_DECAY_MAX_TORQUE_NM, mag_t),
+                )
+                desired = direction * mag_t
+
+        max_delta = FLOAT_TORQUE_SLEW_NM_PER_S * dt
+        if max_delta > 0:
+            delta = max(-max_delta, min(max_delta, desired - self.torque_cmd))
+            self.torque_cmd += delta
+        elif desired == 0:
+            self.torque_cmd = 0.0
+        return "torque", self.torque_cmd
+
+
 @dataclass
 class MotionPlan:
     """一条运动命令的完整计划."""
 
-    kind: str                     # "spin" / "move" / "jog" / "torque"
+    kind: str                     # "spin" / "move" / "jog" / "torque" / "hold" / "float"
     describe: str                 # 人读描述
     mode: str                     # "speed" / "position" / "torque"
     value: float                  # RPM / rad / N·m
@@ -134,6 +411,9 @@ class MotionPlan:
     ramp_s: float = 0.0           # 缓启动时长下限, 也是缓停止时长下限; 0 = 阶跃
     accel_rpm_s: float = DEFAULT_ACCEL_RPM_S  # 速度模式缓启动加速度; 0 = 只用 ramp_s
     decel_rpm_s: float = DEFAULT_DECEL_RPM_S  # 缓停止减速斜率; 0 = 只用 ramp_s
+    decay_rpm_s: float = 0.0      # 稳速抗扰模式: 目标速度缓降斜率(RPM/s); 0 = 纯保持
+    max_rpm: float | None = None  # 稳速抗扰模式: 速度指令上限(RPM); None 表示按配置推算
+    pause_iq_a: float | None = None  # 稳速抗扰模式: 对抗判定电流(A); 0/None 不暂停
 
 
 @dataclass
@@ -168,6 +448,9 @@ class MotionReport:
     accel_rpm_s: float | None = None    # 速度模式使用的缓启动加速度
     decel_s: float | None = None        # 实际缓停止时长
     decel_from_rpm: float | None = None  # 缓停止起始转速
+    decay_rpm_s: float | None = None     # 稳速抗扰模式的缓降斜率
+    max_rpm: float | None = None         # 稳速抗扰模式使用的速度上限
+    pause_iq_a: float | None = None      # 稳速抗扰模式的对抗判定电流
     total_s: float = 0.0                # 从主指令发出到停止的总耗时
     last_command: float | None = None    # 最近一次下发的目标值(RPM 或 N·m)
     fault_before: int | None = None
@@ -223,6 +506,9 @@ class MotionReport:
             "accel_rpm_s": self.accel_rpm_s,
             "decel_s": None if self.decel_s is None else round(self.decel_s, 3),
             "decel_from_rpm": None if self.decel_from_rpm is None else round(self.decel_from_rpm, 3),
+            "decay_rpm_s": self.decay_rpm_s,
+            "max_rpm": None if self.max_rpm is None else round(self.max_rpm, 3),
+            "pause_iq_a": self.pause_iq_a,
             "total_s": round(self.total_s, 3),
             "res": {
                 "start": self.res_start,
@@ -369,6 +655,79 @@ class MotionRunner:
             "torque", torque_nm, duration_ms, ramp_s=ramp_s, decel_rpm_s=decel_rpm_s,
         )
 
+    def plan_hold(
+        self,
+        *,
+        decay_rpm_s: float = DEFAULT_HOLD_DECAY_RPM_S,
+        seconds: float | None = None,
+        ramp_s: float = DEFAULT_RAMP_S,
+        decel_rpm_s: float = DEFAULT_DECEL_RPM_S,
+        max_rpm: float | None = None,
+        pause_iq_a: float | None = DEFAULT_HOLD_PAUSE_IQ_A,
+    ) -> MotionPlan:
+        """稳速抗扰模式: 0x94 目标速度跟随实测值, 手拨时主动抗扰, 松手后缓降."""
+        decay_rpm_s = self._finite(decay_rpm_s, "缓降斜率")
+        if decay_rpm_s < 0:
+            raise ConfigError(f"缓降斜率不能为负, 实际 {decay_rpm_s:g} RPM/s")
+        ramp_s = self._check_ramp(ramp_s)
+        decel_rpm_s = self._check_decel_rate(decel_rpm_s)
+        duration_ms: int | None = None
+        if seconds is not None:
+            seconds = self._check_seconds(seconds)
+            duration_ms = int(round(seconds * 1000))
+        if max_rpm is not None:
+            max_rpm = self._finite(max_rpm, "转速上限")
+            if max_rpm <= 0:
+                raise ConfigError(f"转速上限必须大于 0, 实际 {max_rpm:g} RPM")
+        if pause_iq_a is not None:
+            pause_iq_a = self._finite(pause_iq_a, "对抗判定电流")
+            if pause_iq_a < 0:
+                raise ConfigError(f"对抗判定电流不能为负, 实际 {pause_iq_a:g} A")
+        timing = f"最长 {seconds:g} s" if seconds is not None else "Ctrl-C 退出"
+        decay_text = (
+            f"松手按 {decay_rpm_s:g} RPM/s 缓降" if decay_rpm_s > 0 else "纯速度保持(不缓降)"
+        )
+        pause_text = f", 对抗判定 {pause_iq_a:g} A" if pause_iq_a else ""
+        return MotionPlan(
+            "hold",
+            f"稳速抗扰模式: 速度跟随实测值, {decay_text}{pause_text}, {timing}",
+            "speed", 0.0, duration_ms,
+            ramp_s=ramp_s, decel_rpm_s=decel_rpm_s,
+            decay_rpm_s=decay_rpm_s, max_rpm=max_rpm, pause_iq_a=pause_iq_a,
+        )
+
+    def plan_float(
+        self,
+        *,
+        decay_rpm_s: float = DEFAULT_FLOAT_DECAY_RPM_S,
+        seconds: float | None = None,
+        ramp_s: float = DEFAULT_RAMP_S,
+        decel_rpm_s: float = DEFAULT_DECEL_RPM_S,
+        max_rpm: float | None = None,
+    ) -> MotionPlan:
+        """零重力漂浮模式: 待机无力矩, 松手后切速度环按 `decay_rpm_s` 主动缓降."""
+        decay_rpm_s = self._finite(decay_rpm_s, "缓降斜率")
+        if decay_rpm_s <= 0:
+            raise ConfigError(f"缓降斜率必须大于 0, 实际 {decay_rpm_s:g} RPM/s")
+        ramp_s = self._check_ramp(ramp_s)
+        decel_rpm_s = self._check_decel_rate(decel_rpm_s)
+        duration_ms: int | None = None
+        if seconds is not None:
+            seconds = self._check_seconds(seconds)
+            duration_ms = int(round(seconds * 1000))
+        if max_rpm is not None:
+            max_rpm = self._finite(max_rpm, "转速上限")
+            if max_rpm <= 0:
+                raise ConfigError(f"转速上限必须大于 0, 实际 {max_rpm:g} RPM")
+        timing = f"最长 {seconds:g} s" if seconds is not None else "Ctrl-C 退出"
+        return MotionPlan(
+            "float",
+            f"零重力漂浮模式: 待机 0 N·m, 松手按 {decay_rpm_s:g} RPM/s 主动缓降, {timing}",
+            "speed", 0.0, duration_ms,
+            ramp_s=ramp_s, decel_rpm_s=decel_rpm_s,
+            decay_rpm_s=decay_rpm_s, max_rpm=max_rpm,
+        )
+
     def plan_move(
         self,
         target_rad: float,
@@ -425,8 +784,16 @@ class MotionRunner:
                 duration_ms = plan.duration_ms or 0
             report.target, report.duration_s = target_rad, duration_s
 
-            report.res_neutral = client.speed(0.0, plan.hold_ms).res_code
-            self.emit("neutralize", res=report.res_neutral)
+            if plan.kind == "float":
+                # 先按规则发速度 0 覆盖残留, 再用 0x93 力矩 0 作为最后一条指令:
+                # 0x91 使能瞬间即进入无力矩状态.
+                client.speed(0.0, plan.hold_ms)
+                neutral = self._send_command("torque", 0.0, plan.hold_ms)
+                report.res_neutral = neutral.res_code
+                self.emit("neutralize", res=report.res_neutral, mode="torque")
+            else:
+                report.res_neutral = client.speed(0.0, plan.hold_ms).res_code
+                self.emit("neutralize", res=report.res_neutral, mode="speed")
 
             armed = True
             report.res_start = self._start()
@@ -437,8 +804,13 @@ class MotionRunner:
                     report.res_start,
                     frames.encode_start(),
                 )
-            report.res_hold = client.speed(0.0, plan.hold_ms).res_code
-            self.emit("hold", res=report.res_hold)
+            if plan.kind == "float":
+                hold = self._send_command("torque", 0.0, plan.hold_ms)
+                report.res_hold = hold.res_code
+                self.emit("hold", res=report.res_hold, mode="torque")
+            else:
+                report.res_hold = client.speed(0.0, plan.hold_ms).res_code
+                self.emit("hold", res=report.res_hold, mode="speed")
 
             t0 = self.clock()
             if plan.mode == "position":
@@ -446,6 +818,12 @@ class MotionRunner:
                 report.res_command = report.feedback.res_code
                 self.emit("command", feedback=report.feedback, t0=t0)
                 self._monitor(report, t0, duration_s)
+            elif plan.kind == "hold":
+                deadline_s = None if plan.duration_ms is None else duration_s
+                self._run_hold(report, plan, t0, deadline_s)
+            elif plan.kind == "float":
+                deadline_s = None if plan.duration_ms is None else duration_s
+                self._run_float(report, plan, t0, deadline_s)
             else:
                 wanted = (
                     ramp_seconds(plan.value, plan.ramp_s, plan.accel_rpm_s)
@@ -457,8 +835,11 @@ class MotionRunner:
                 report.accel_rpm_s = plan.accel_rpm_s if plan.mode == "speed" else None
                 self._run_ramped(report, plan, t0, duration_s)
         except KeyboardInterrupt:
-            report.error = "用户中断(Ctrl-C)"
-            self.emit("error", message=report.error)
+            if plan.kind in ("hold", "float") and armed and t0 is not None:
+                self.emit("interrupt")
+            else:
+                report.error = "用户中断(Ctrl-C)"
+                self.emit("error", message=report.error)
             if armed and t0 is not None and plan.mode in ("speed", "torque"):
                 self._ease_down(report, plan, t0)
         except DevkitError as exc:
@@ -513,7 +894,7 @@ class MotionRunner:
         return self._send_command(plan.mode, value, duration_ms)
 
     def _send_command(self, mode: str, value: float, duration_ms: int | None = None) -> frames.Feedback:
-        duration = self.setpoint_ms if duration_ms is None else max(1, int(duration_ms))
+        duration = self.setpoint_ms if duration_ms is None else max(0, int(duration_ms))
         if mode == "torque":
             return self.client.torque(value, duration)
         return self.client.speed(value, duration)
@@ -523,6 +904,97 @@ class MotionRunner:
             return self.client.indicator(IND_OUTPUT_RPM)
         except DevkitError:
             return None
+
+    def _output_limit_rpm(self) -> float | None:
+        """按 `0x02` / `0x11` 推算输出轴转速上限; 读取失败返回 None."""
+        try:
+            max_motor_rpm = self.client.read_config(0x00, 0x02).value
+            ratio = self.client.read_config(0x00, 0x11).value
+        except DevkitError:
+            return None
+        if not isinstance(max_motor_rpm, (int, float)) or not isinstance(ratio, (int, float)):
+            return None
+        if float(ratio) <= 0 or float(max_motor_rpm) <= 0:
+            return None
+        return float(max_motor_rpm) / float(ratio)
+
+    def _run_hold(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float | None) -> None:
+        """稳速抗扰模式: 0x94 目标速度跟随实测转速, 手拨时速度环主动抗扰.
+
+        每拍把目标设为实测转速向 0 偏移 `decay_rpm_s * dt`; 手拨时速度环会加大
+        电流对抗外力. 当上拍 |Iq| 达到 `pause_iq_a` 时暂停缓降偏置 (目标取实测),
+        避免固定误差让速度环积分持续顶高电流. 退出后按速度模式缓停.
+        """
+        limit = plan.max_rpm if plan.max_rpm is not None else self._output_limit_rpm()
+        report.decay_rpm_s = plan.decay_rpm_s
+        report.max_rpm = limit
+        report.pause_iq_a = plan.pause_iq_a
+        self.emit(
+            "hold_mode",
+            decay_rpm_s=plan.decay_rpm_s,
+            max_rpm=limit,
+            pause_iq_a=plan.pause_iq_a,
+            hz=1.0 / self.period_s,
+        )
+
+        deadline = None if duration_s is None else t0 + duration_s
+        last_t = t0
+        next_t = t0
+        last_feedback: frames.Feedback | None = None
+        last_iq_a: float | None = None
+        first = True
+        while True:
+            now = self.clock()
+            if deadline is not None and now >= deadline:
+                break
+            if next_t > now:
+                self.sleep(next_t - now)
+                now = self.clock()
+                if deadline is not None and now >= deadline:
+                    break
+            next_t += self.period_s
+            dt = min(HOLD_DT_MAX_S, max(0.0, now - last_t))
+            last_t = now
+
+            measured = self._current_rpm()
+            if measured is None and last_feedback is not None:
+                measured = last_feedback.speed_rpm
+            if measured is None:
+                measured = report.last_command or 0.0
+            target = hold_target(
+                measured,
+                plan.decay_rpm_s,
+                dt,
+                limit,
+                iq_a=last_iq_a,
+                pause_iq_a=plan.pause_iq_a,
+            )
+
+            feedback = self._send_command("speed", target)
+            last_feedback = feedback
+            report.last_command = target
+            if first:
+                report.feedback = feedback
+                report.res_command = feedback.res_code
+                self.emit("command", feedback=feedback, t0=t0)
+                first = False
+            iq_a = self.client.indicator(IND_IQ)
+            if iq_a is not None:
+                last_iq_a = iq_a
+            sample = Sample(
+                self.clock() - t0,
+                measured,
+                self.client.indicator(IND_OUTPUT_ANGLE),
+                float(feedback.temp_c),
+                iq_a,
+                command=target,
+                command_mode="speed",
+            )
+            self._record(report, sample)
+
+        if duration_s is None:
+            report.duration_s = self.clock() - t0
+        self._stop_from_current(report, plan, t0)
 
     def _run_ramped(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float) -> None:
         """速度/力矩模式: 运行段按斜坡下发, 运行时长结束后按实际转速缓停."""
@@ -560,6 +1032,70 @@ class MotionRunner:
 
         self._stop_from_current(report, plan, t0)
 
+    def _run_float(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float | None) -> None:
+        """零重力漂浮模式: 全程 0x93 力矩模式, 松手后力矩缓降."""
+        limit = plan.max_rpm if plan.max_rpm is not None else self._output_limit_rpm()
+        report.decay_rpm_s = plan.decay_rpm_s
+        report.max_rpm = limit
+        self.emit(
+            "float_mode",
+            decay_rpm_s=plan.decay_rpm_s,
+            max_rpm=limit,
+            hz=1.0 / self.period_s,
+        )
+
+        controller = FloatController()
+        deadline = None if duration_s is None else t0 + duration_s
+        last_t = t0
+        next_t = t0
+        last_feedback: frames.Feedback | None = None
+        first = True
+        while True:
+            now = self.clock()
+            if deadline is not None and now >= deadline:
+                break
+            if next_t > now:
+                self.sleep(next_t - now)
+                now = self.clock()
+                if deadline is not None and now >= deadline:
+                    break
+            next_t += self.period_s
+            dt = min(HOLD_DT_MAX_S, max(0.0, now - last_t))
+            last_t = now
+
+            measured = self._current_rpm()
+            if measured is None and last_feedback is not None:
+                measured = last_feedback.speed_rpm
+            if measured is None:
+                measured = 0.0
+            prev_state = controller.state
+            # controller 内部做 3 点中值滤波, 状态判断用滤波值, 记录保留原始转速.
+            mode, target = controller.step(measured, dt, plan.decay_rpm_s, limit)
+            if controller.state != prev_state:
+                self.emit("float_state", state=controller.state, rpm=measured)
+            feedback = self._send_command(mode, target)
+            last_feedback = feedback
+            report.last_command = target
+            if first:
+                report.feedback = feedback
+                report.res_command = feedback.res_code
+                self.emit("command", feedback=feedback, t0=t0)
+                first = False
+            sample = Sample(
+                self.clock() - t0,
+                measured,
+                feedback.pos_rad,
+                float(feedback.temp_c),
+                self.client.indicator(IND_IQ),
+                command=target,
+                command_mode=mode,
+            )
+            self._record(report, sample)
+
+        if duration_s is None:
+            report.duration_s = self.clock() - t0
+        self._stop_from_current(report, plan, t0)
+
     def _stop_from_current(self, report: MotionReport, plan: MotionPlan, t0: float) -> None:
         """运行时长结束后缓停.
 
@@ -570,8 +1106,20 @@ class MotionRunner:
         if rpm is None:
             rpm = report.rpm_before_stop
         if plan.mode == "speed":
-            start = rpm if rpm is not None else (report.last_command or 0.0)
-            self._decelerate_speed(report, plan, t0, start)
+            if rpm is not None:
+                start = rpm
+            elif plan.kind == "float":
+                start = report.rpm_before_stop or 0.0
+            else:
+                start = report.last_command or 0.0
+            if report.max_rpm is not None:
+                # 稳速抗扰模式下转速可能被手拨到输出上限以上; 超限的速度帧会被电驱拒绝
+                # 并置异常, 所以退出缓停的首拍目标也钳到上限.
+                start = max(-report.max_rpm, min(report.max_rpm, start))
+            self._decelerate_speed(
+                report, plan, t0, start,
+                first_duration_ms=0 if plan.kind == "float" else None,
+            )
             self._settle(report, t0)
             return
 
@@ -587,7 +1135,15 @@ class MotionRunner:
                   from_rpm=report.decel_from_rpm, rate=0.0)
         self._release_torque(report, t0, start_torque, report.decel_s)
 
-    def _decelerate_speed(self, report: MotionReport, plan: MotionPlan, t0: float, start_rpm: float) -> None:
+    def _decelerate_speed(
+        self,
+        report: MotionReport,
+        plan: MotionPlan,
+        t0: float,
+        start_rpm: float,
+        *,
+        first_duration_ms: int | None = None,
+    ) -> None:
         """把速度环目标从实际转速按 S 形降到 0; 转速越高耗时越长."""
         start_rpm = float(start_rpm)
         report.decel_from_rpm = abs(start_rpm)
@@ -598,6 +1154,7 @@ class MotionRunner:
         seconds = report.decel_s
         t_start = self.clock()
         next_t = t_start
+        first = True
         while True:
             now = self.clock()
             elapsed = now - t_start
@@ -611,7 +1168,10 @@ class MotionRunner:
                     break
             next_t += self.period_s
             value = start_rpm * (1.0 - smoothstep(elapsed / seconds))
-            self._send_command("speed", value)
+            self._send_command(
+                "speed", value, first_duration_ms if first else None
+            )
+            first = False
             report.last_command = value
             sample = self._sample(self.clock() - t0)
             sample.command = value

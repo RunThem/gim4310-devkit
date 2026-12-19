@@ -18,9 +18,18 @@ from devkit import frames
 from devkit.client import GimClient
 from devkit.errors import ConfigError, ResponseError
 from devkit.motion import (
+    DEFAULT_FLOAT_DECAY_RPM_S,
+    DEFAULT_HOLD_DECAY_RPM_S,
+    DEFAULT_HOLD_PAUSE_IQ_A,
+    FLOAT_DECAY_GRACE_SAMPLES,
+    FLOAT_RELEASE_ERROR_RPM,
+    FLOAT_START_RPM,
+    HOLD_STOP_RPM,
     MIN_MOVE_S,
+    FloatController,
     MotionRunner,
     decel_seconds,
+    hold_target,
     ramp_in_setpoint,
     ramp_seconds,
     smoothstep,
@@ -425,6 +434,385 @@ class TorqueTest(unittest.TestCase):
     def test_torque_plan_keeps_requested_value(self) -> None:
         _, runner, _ = make_runner()
         self.assertEqual(runner.plan_torque(1.5, 0.2).value, 1.5)
+
+
+class HoldTest(unittest.TestCase):
+    """稳速抗扰模式: 0x94 速度跟随实测转速, 手拨时主动对抗并缓降."""
+
+    def test_hold_target_helper(self) -> None:
+        self.assertEqual(hold_target(0.0, 20.0, 0.02), 0.0)
+        self.assertEqual(hold_target(HOLD_STOP_RPM / 2, 20.0, 0.02), 0.0)
+        self.assertAlmostEqual(hold_target(60.0, 20.0, 0.02), 59.6, places=6)
+        self.assertAlmostEqual(hold_target(-60.0, 20.0, 0.02), -59.6, places=6)
+        self.assertAlmostEqual(hold_target(60.0, 20.0, 0.0), 60.0, places=6)
+        self.assertAlmostEqual(hold_target(60.0, 20.0, 0.02, max_rpm=10.0), 10.0, places=6)
+        self.assertAlmostEqual(hold_target(-60.0, 20.0, 0.02, max_rpm=10.0), -10.0, places=6)
+        # decay 0 = 纯速度保持
+        self.assertAlmostEqual(hold_target(60.0, 0.0, 0.02), 60.0, places=6)
+        # |Iq| 达到对抗判定值时暂停缓降, 目标取实测值
+        self.assertAlmostEqual(
+            hold_target(60.0, 20.0, 0.02, iq_a=2.0, pause_iq_a=1.0), 60.0, places=6
+        )
+        self.assertAlmostEqual(
+            hold_target(60.0, 20.0, 0.02, iq_a=-2.0, pause_iq_a=1.0), 60.0, places=6
+        )
+        self.assertAlmostEqual(
+            hold_target(60.0, 20.0, 0.02, iq_a=0.4, pause_iq_a=1.0), 59.6, places=6
+        )
+        # 对抗判定为 0 时不暂停
+        self.assertAlmostEqual(
+            hold_target(60.0, 20.0, 0.02, iq_a=5.0, pause_iq_a=0.0), 59.6, places=6
+        )
+
+    def test_plan_hold_defaults_and_validation(self) -> None:
+        _, runner, _ = make_runner()
+        plan = runner.plan_hold()
+        self.assertEqual(plan.kind, "hold")
+        self.assertEqual(plan.mode, "speed")
+        self.assertEqual(plan.decay_rpm_s, DEFAULT_HOLD_DECAY_RPM_S)
+        self.assertEqual(plan.pause_iq_a, DEFAULT_HOLD_PAUSE_IQ_A)
+        self.assertIsNone(plan.duration_ms)
+        self.assertIsNone(plan.max_rpm)
+        self.assertEqual(runner.plan_hold(decay_rpm_s=0).decay_rpm_s, 0.0)
+        with self.assertRaises(ConfigError):
+            runner.plan_hold(decay_rpm_s=-1)
+        with self.assertRaises(ConfigError):
+            runner.plan_hold(decay_rpm_s=float("nan"))
+        with self.assertRaises(ConfigError):
+            runner.plan_hold(seconds=0)
+        with self.assertRaises(ConfigError):
+            runner.plan_hold(max_rpm=0)
+        with self.assertRaises(ConfigError):
+            runner.plan_hold(pause_iq_a=-0.1)
+        with self.assertRaises(ConfigError):
+            runner.plan_hold(ramp_s=-0.1)
+
+    def test_hold_follows_hand_and_decays(self) -> None:
+        drive, runner, client = make_runner()
+        injected = False
+
+        def inject(kind: str, payload: dict) -> None:
+            nonlocal injected
+            if kind == "sample" and not injected and payload["sample"].t >= 0.05:
+                injected = True
+                drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)  # 手拨到 60 RPM
+
+        runner.on_event = inject
+        report = runner.run(
+            runner.plan_hold(
+                decay_rpm_s=20, seconds=0.4, ramp_s=0.05, decel_rpm_s=480, max_rpm=200
+            )
+        )
+        self.assertTrue(injected)
+        self.assertTrue(report.ok, report.error)
+        self.assertEqual(report.decay_rpm_s, 20)
+        self.assertFalse(drive.enabled)
+        self.assertEqual(report.stop_res, [0])
+
+        samples = [s for s in report.samples if s.rpm is not None and s.command is not None]
+        self.assertTrue(all(s.command_mode == "speed" for s in samples))
+        self.assertTrue(all(abs(s.command) <= abs(s.rpm) + 1e-6 for s in samples))
+        peak = max(s.rpm for s in samples)
+        self.assertGreater(peak, 40.0)
+        self.assertGreater(max(s.command for s in samples), 40.0)  # 目标跟着手走, 不是直接刹到 0
+        self.assertLess(samples[-1].rpm, peak - 1.0)  # 松手后主动缓降
+        client.close()
+
+    def test_hold_pauses_decay_when_current_high(self) -> None:
+        class _HighIqDrive(MockGimDrive):
+            def handle(self, frame: bytes) -> bytes | None:
+                data = bytes(frame)
+                if data[0] == frames.CMD_INDICATOR and data[1] == 0x09:
+                    self._advance(time.monotonic())
+                    return bytes([frames.CMD_INDICATOR, 0x09, 0x00, 0x00]) + struct.pack("<f", 2.0)
+                return super().handle(data)
+
+        drive, runner, client = make_runner(_HighIqDrive())
+        injected = False
+
+        def inject(kind: str, payload: dict) -> None:
+            nonlocal injected
+            if kind == "sample" and not injected:
+                injected = True
+                drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)
+
+        runner.on_event = inject
+        report = runner.run(
+            runner.plan_hold(
+                decay_rpm_s=20, seconds=0.2, ramp_s=0.05, decel_rpm_s=480,
+                max_rpm=200, pause_iq_a=1.0,
+            )
+        )
+        self.assertTrue(report.ok, report.error)
+        self.assertEqual(report.pause_iq_a, 1.0)
+        # 高 Iq 时缓降暂停: 目标等于实测转速, 而不是再向下偏移 (只看运行段, 不含退出缓停)
+        hold_samples = [
+            s for s in report.samples
+            if s.t < report.duration_s - 1e-6
+            and s.rpm is not None and s.command is not None and abs(s.rpm) > 1.0
+        ]
+        self.assertTrue(hold_samples)
+        self.assertTrue(all(abs(s.command - s.rpm) < 1e-6 for s in hold_samples))
+        client.close()
+
+    def test_hold_clamps_commands_to_limit(self) -> None:
+        drive, runner, client = make_runner()
+        injected = False
+
+        def inject(kind: str, payload: dict) -> None:
+            nonlocal injected
+            if kind == "sample" and not injected:
+                injected = True
+                drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)
+
+        runner.on_event = inject
+        report = runner.run(
+            runner.plan_hold(
+                decay_rpm_s=20, seconds=0.15, ramp_s=0.05, decel_rpm_s=480, max_rpm=10
+            )
+        )
+        self.assertTrue(report.ok, report.error)
+        self.assertEqual(report.max_rpm, 10)
+        sent = [bytes(f.data) for f in client._transport.sent]
+        speed_cmds = [
+            struct.unpack("<f", f[1:5])[0]
+            for f in sent
+            if f[0] == frames.CMD_SPEED and struct.unpack("<f", f[1:5])[0] != 0.0
+        ]
+        self.assertTrue(speed_cmds)
+        self.assertLessEqual(max(abs(v) for v in speed_cmds), 10.0 + 1e-6)
+        self.assertAlmostEqual(max(abs(v) for v in speed_cmds), 10.0, places=4)
+        client.close()
+
+    def test_hold_derives_limit_from_config(self) -> None:
+        drive, runner, client = make_runner()
+        drive.configs[(0x00, 0x02)] = 100
+        drive.configs[(0x00, 0x11)] = 10  # 输出上限 = 10 RPM
+        drive.omega_rad_s = 50.0 * (2.0 * 3.141592653589793 / 60.0)
+        report = runner.run(
+            runner.plan_hold(decay_rpm_s=20, seconds=0.12, ramp_s=0.05, decel_rpm_s=480)
+        )
+        self.assertTrue(report.ok, report.error)
+        self.assertAlmostEqual(report.max_rpm or 0.0, 10.0, places=6)
+        sent = [bytes(f.data) for f in client._transport.sent]
+        speed_cmds = [
+            struct.unpack("<f", f[1:5])[0]
+            for f in sent
+            if f[0] == frames.CMD_SPEED
+        ]
+        self.assertLessEqual(max(abs(v) for v in speed_cmds), 10.0 + 1e-6)
+        client.close()
+
+    def test_hold_keyboard_interrupt_exits_cleanly(self) -> None:
+        drive, runner, client = make_runner()
+        fired = False
+
+        def interrupt(kind: str, payload: dict) -> None:
+            nonlocal fired
+            if kind == "sample" and not fired:
+                fired = True
+                raise KeyboardInterrupt
+
+        runner.on_event = interrupt
+        report = runner.run(runner.plan_hold(seconds=None, ramp_s=0.05, decel_rpm_s=480))
+        self.assertTrue(fired)
+        self.assertEqual(report.error, "")
+        self.assertTrue(report.ok, (report.error, report.stop_res))
+        self.assertFalse(drive.enabled)
+        client.close()
+
+
+class FloatTest(unittest.TestCase):
+    """零重力漂浮模式: 全程 0x93 力矩, 待机力矩 0, 松手后力矩缓降."""
+
+    @staticmethod
+    def _drive_to_decay(ctrl: FloatController, sign: float = 1.0):
+        for _ in range(3):
+            ctrl.step(0.0, 0.01, 20.0)
+        for rpm in (5.0, 20.0, 40.0, 45.0, 38.0, 34.0, 30.0):
+            ctrl.step(sign * rpm, 0.01, 20.0)
+        return ctrl.step(sign * 25.0, 0.01, 20.0)
+
+    def test_plan_float_defaults_and_validation(self) -> None:
+        _, runner, _ = make_runner()
+        plan = runner.plan_float()
+        self.assertEqual(plan.kind, "float")
+        self.assertEqual(plan.mode, "speed")
+        self.assertEqual(plan.decay_rpm_s, DEFAULT_FLOAT_DECAY_RPM_S)
+        self.assertIsNone(plan.duration_ms)
+        self.assertIsNone(plan.max_rpm)
+        with self.assertRaises(ConfigError):
+            runner.plan_float(decay_rpm_s=0)
+        with self.assertRaises(ConfigError):
+            runner.plan_float(decay_rpm_s=-1)
+        with self.assertRaises(ConfigError):
+            runner.plan_float(decay_rpm_s=float("nan"))
+        with self.assertRaises(ConfigError):
+            runner.plan_float(seconds=0)
+        with self.assertRaises(ConfigError):
+            runner.plan_float(max_rpm=0)
+        with self.assertRaises(ConfigError):
+            runner.plan_float(ramp_s=-0.1)
+
+    def test_float_controller_filters_single_glitch(self) -> None:
+        ctrl = FloatController()
+        for _ in range(3):
+            self.assertEqual(ctrl.step(0.0, 0.01, 20.0), ("torque", 0.0))
+        # 静止时 0xB4/0x14 的单点尖峰 (实测约 +-1.4 RPM) 不应触发拨动状态
+        for rpm in (1.4, 0.0, 0.0, -1.4, 0.0, 0.0):
+            self.assertEqual(ctrl.step(rpm, 0.01, 20.0), ("torque", 0.0))
+            self.assertEqual(ctrl.state, "idle")
+
+    def test_float_controller_state_machine(self) -> None:
+        ctrl = FloatController()
+        mode, cmd = self._drive_to_decay(ctrl)
+        self.assertEqual(mode, "torque")
+        self.assertEqual(ctrl.state, "decay")
+        # 进入缓降后一拍: ref=27.6, 滤波=30 => 0.068 + 0.005*(27.6-30) = 0.056
+        self.assertAlmostEqual(cmd, 0.056, places=6)
+
+        # 正常跟随参考: 力矩稳定在正的小值, 全程仍是 0x93 力矩模式
+        for _ in range(20):
+            mode, cmd = ctrl.step(ctrl.ref_rpm, 0.01, 20.0)
+            self.assertEqual(mode, "torque")
+        self.assertEqual(ctrl.state, "decay")
+        self.assertGreater(cmd, 0.03)
+        self.assertLess(cmd, 0.09)
+
+        # 手重新介入: 建立期后速度偏离参考超过阈值连续 2 拍 => free
+        for _ in range(FLOAT_DECAY_GRACE_SAMPLES):
+            ctrl.step(ctrl.ref_rpm, 0.01, 20.0)
+        self.assertEqual(ctrl.state, "decay")
+        target_bad = ctrl.ref_rpm + 12.0
+        ctrl.step(target_bad, 0.01, 20.0)
+        ctrl.step(target_bad, 0.01, 20.0)
+        self.assertEqual(ctrl.state, "free")
+
+        # 手还在拖着减速时保持 free, 力矩斜率释放到 0
+        cur = ctrl.filtered_rpm
+        for delta in (2.0, 4.0, 6.0, 8.0):
+            mode, cmd = ctrl.step(cur - delta, 0.01, 20.0)
+            self.assertEqual(mode, "torque")
+            self.assertEqual(ctrl.state, "free")
+        self.assertAlmostEqual(ctrl.torque_cmd, 0.0, places=6)
+
+        # 速度稳定几拍后重新进入 driven (仍无力矩), 松手后再进入缓降
+        stable = cur - 8.0
+        for _ in range(5):
+            ctrl.step(stable, 0.01, 20.0)
+        self.assertEqual(ctrl.state, "driven")
+        self.assertAlmostEqual(ctrl.torque_cmd, 0.0, places=6)
+        for rpm in (stable - 4.0, stable - 8.0, stable - 12.0, stable - 16.0):
+            ctrl.step(rpm, 0.01, 20.0)
+        self.assertEqual(ctrl.state, "decay")
+
+    def test_float_controller_negative_direction(self) -> None:
+        ctrl = FloatController()
+        mode, cmd = self._drive_to_decay(ctrl, sign=-1.0)
+        self.assertEqual(mode, "torque")
+        self.assertEqual(ctrl.state, "decay")
+        self.assertAlmostEqual(cmd, -0.056, places=6)
+        # 方向为负时缓降力矩也为负
+        mode, cmd = ctrl.step(ctrl.ref_rpm, 0.01, 20.0)
+        self.assertEqual(mode, "torque")
+        self.assertLess(cmd, 0.0)
+
+    def test_float_controller_torque_slew_and_limit(self) -> None:
+        ctrl = FloatController()
+        self._drive_to_decay(ctrl)
+        self.assertEqual(ctrl.state, "decay")
+        # 给一个很大的负速度误差, 目标力矩会被钳到上限, 但每拍变化不超过斜率
+        prev = ctrl.torque_cmd
+        for _ in range(6):
+            mode, cmd = ctrl.step(5.0, 0.01, 20.0)
+            self.assertEqual(mode, "torque")
+            self.assertLessEqual(abs(cmd - prev), 0.04 + 1e-9)
+            self.assertLessEqual(abs(cmd), 0.15 + 1e-9)
+            prev = cmd
+        self.assertAlmostEqual(prev, 0.15, places=6)
+
+    def test_float_controller_decay_grace(self) -> None:
+        ctrl = FloatController()
+        self._drive_to_decay(ctrl)
+        self.assertEqual(ctrl.state, "decay")
+        # 刚进入缓降的建立期内, 速度偏差不应把状态踢出
+        for _ in range(FLOAT_DECAY_GRACE_SAMPLES - 1):
+            mode, _ = ctrl.step(ctrl.ref_rpm - 6.0, 0.01, 20.0)
+            self.assertEqual(mode, "torque")
+            self.assertEqual(ctrl.state, "decay")
+        # 建立期过后同样的偏差连续 2 拍会判定手介入
+        for _ in range(4):
+            ctrl.step(ctrl.ref_rpm - 6.0, 0.01, 20.0)
+        self.assertEqual(ctrl.state, "free")
+
+    def test_float_standby_and_active_decay(self) -> None:
+        drive, runner, client = make_runner()
+        phase = 0
+        states: list[str] = []
+
+        def scripted(kind: str, payload: dict) -> None:
+            nonlocal phase
+            if kind == "float_state":
+                states.append(payload["state"])
+                if payload["state"] == "decay":
+                    phase = 3
+                return
+            if kind != "sample":
+                return
+            t = payload["sample"].t
+            if phase == 0 and t >= 0.05:
+                phase = 1
+                drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)  # 手拨到 60 RPM
+            elif phase == 1 and t >= 0.15:
+                phase = 2
+            elif phase == 2:
+                # 模拟松手后的减速器摩擦: 每拍下降 2 RPM
+                drive.omega_rad_s = max(0.0, drive.rpm - 2.0) * (
+                    2.0 * 3.141592653589793 / 60.0
+                )
+
+        runner.on_event = scripted
+        report = runner.run(
+            runner.plan_float(
+                decay_rpm_s=20, seconds=0.4, ramp_s=0.05, decel_rpm_s=480, max_rpm=200
+            )
+        )
+        self.assertTrue(report.ok, report.error)
+        self.assertEqual(report.kind, "float")
+        self.assertFalse(drive.enabled)
+        self.assertEqual(report.stop_res, [0])
+        self.assertIn("driven", states)
+        self.assertIn("decay", states)
+        # 先按规则速度 0 覆盖残留, 再切力矩 0, 再启动, 保持力矩 0
+        self.assertEqual(drive.control_log[:4], [
+            frames.CMD_SPEED, frames.CMD_TORQUE, frames.CMD_START, frames.CMD_TORQUE
+        ])
+        run_samples = [
+            s for s in report.samples
+            if s.t < report.duration_s - 1e-6 and s.command is not None
+        ]
+        self.assertTrue(run_samples)
+        self.assertTrue(all(s.command_mode == "torque" for s in run_samples))
+        self.assertTrue(any((s.command or 0.0) != 0.0 for s in run_samples))
+        client.close()
+
+    def test_float_keyboard_interrupt_exits_cleanly(self) -> None:
+        drive, runner, client = make_runner()
+        fired = False
+
+        def interrupt(kind: str, payload: dict) -> None:
+            nonlocal fired
+            if kind == "sample" and not fired:
+                fired = True
+                raise KeyboardInterrupt
+
+        runner.on_event = interrupt
+        report = runner.run(runner.plan_float(seconds=None, ramp_s=0.05, decel_rpm_s=480))
+        self.assertTrue(fired)
+        self.assertEqual(report.error, "")
+        self.assertTrue(report.ok, (report.error, report.stop_res))
+        self.assertFalse(drive.enabled)
+        client.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

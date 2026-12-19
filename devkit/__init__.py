@@ -16,7 +16,10 @@
 
 命令直接发送: 客户端不做风险分级, 不施加限值, 也不做协议闸门. 运动类命令建议走
 `motion.MotionRunner`, 它会在 `finally` 里补发停止帧, 速度目标按 120 RPM/s 爬坡, 停止按
-实际转速缓停; 直接调用 `client.speed`/`client.torque` 是阶跃命令, 不适合自由放置的电机.
+实际转速缓停; `float` 零重力模式全程用 0x93 力矩模式, 待机与手拨期间保持 0 N·m,
+松手后输出很小的摩擦前馈缓降力矩; `hold` 稳速抗扰模式在主机侧用 0x94 跟随实测输出
+转速, 手拨时电流对抗外力.
+直接调用 `client.speed`/`client.torque` 是阶跃命令, 不适合自由放置的电机.
 """
 
 from __future__ import annotations

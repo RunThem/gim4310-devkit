@@ -141,7 +141,7 @@
 ## 9. 工程约定
 
 - 帧构造与量化公式只在 `devkit/frames.py` 实现一次.
-- 所有运动流程走 `devkit` (`python devkit.py spin|move|jog|torque` 或 `motion.MotionRunner`), 不手拼控制帧; 必须用 `finally` 停止.
+- 所有运动流程走 `devkit` (`python devkit.py spin|move|jog|torque|hold|float` 或 `motion.MotionRunner`), 不手拼控制帧; 必须用 `finally` 停止.
 - 所有 `Duration` 显式赋值, 但不得把 Duration 当停车兜底.
 - 单位写进变量名 (`pos_rad`, `vel_rpm`, `torque_nm`, `temp_c`).
 - 测试用 `tests/fake_drive.py` 的假电驱与假传输层, 不打开适配器.

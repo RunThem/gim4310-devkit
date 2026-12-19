@@ -539,6 +539,76 @@ class CliSmokeTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("轴几乎没动", out)
 
+    def test_hold(self):
+        code, out, _, drive = self._run(
+            ["hold", "--sec", "0.12", "--decay-rpm-s", "15", "--ramp", "0.05",
+             "--decel-rpm-s", "480"]
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("[结果] 正常", out)
+        self.assertIn("稳速抗扰模式", out)
+        self.assertIn("稳速抗扰  缓降 15 RPM/s, 对抗判定 1 A, 速度上限", out)
+        self.assertIn("0x91 启动: RES = 0x00", out)
+        self.assertIn("0x92 停止: RES = 0x00", out)
+        self.assertIn(frames.CMD_SPEED, drive.control_log)
+        self.assertFalse(drive.enabled)
+
+    def test_hold_json_and_default_hz(self):
+        args = build_parser().parse_args(["hold"])
+        self.assertEqual(args.hold_hz, 50.0)
+        self.assertEqual(args.pause_iq, 1.0)
+        self.assertIsNone(args.seconds)
+        code, out, _, _ = self._run(
+            ["hold", "--sec", "0.12", "--ramp", "0.05", "--decel-rpm-s", "480", "--json"]
+        )
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["kind"], "hold")
+        self.assertEqual(payload["decay_rpm_s"], 20)
+        self.assertEqual(payload["pause_iq_a"], 1.0)
+        self.assertAlmostEqual(payload["max_rpm"], 300.0 / 9.0, places=2)
+        self.assertEqual(payload["res"]["start"], 0)
+        self.assertEqual(payload["res"]["command"], 0)
+        self.assertEqual(payload["res"]["zero"], 0)
+        self.assertTrue(payload["samples"])
+        self.assertTrue(all(s["cmd_mode"] in (None, "speed") for s in payload["samples"]))
+        self.assertTrue(any(s["cmd_mode"] == "speed" for s in payload["samples"]))
+
+    def test_float(self):
+        code, out, _, drive = self._run(
+            ["float", "--sec", "0.12", "--ramp", "0.05", "--decel-rpm-s", "480"]
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("[结果] 正常", out)
+        self.assertIn("零重力漂浮模式", out)
+        self.assertIn("0x93 力矩 0 覆盖残留指令", out)
+        self.assertIn("0x93 力矩 0 保持", out)
+        self.assertIn("零重力    缓降 5 RPM/s", out)
+        self.assertIn("0x92 停止: RES = 0x00", out)
+        self.assertIn(frames.CMD_TORQUE, drive.control_log)
+        self.assertFalse(drive.enabled)
+
+    def test_float_json_and_default_hz(self):
+        args = build_parser().parse_args(["float"])
+        self.assertEqual(args.float_hz, 100.0)
+        self.assertIsNone(args.seconds)
+        code, out, _, _ = self._run(
+            ["float", "--sec", "0.12", "--ramp", "0.05", "--decel-rpm-s", "480", "--json"]
+        )
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["kind"], "float")
+        self.assertEqual(payload["decay_rpm_s"], 5)
+        self.assertAlmostEqual(payload["max_rpm"], 300.0 / 9.0, places=2)
+        self.assertEqual(payload["res"]["start"], 0)
+        self.assertEqual(payload["res"]["command"], 0)
+        self.assertEqual(payload["res"]["zero"], 0)
+        self.assertTrue(payload["samples"])
+        self.assertEqual(payload["samples"][1]["cmd_mode"], "torque")
+        self.assertEqual(payload["samples"][1]["cmd"], 0.0)
+
     def test_raw(self):
         code, out, _, _ = self._run(["raw", "--hex", "84 00 11 00 00 00 00 00"])
         self.assertEqual(code, 0)

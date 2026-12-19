@@ -480,7 +480,7 @@ class CliSmokeTest(unittest.TestCase):
         self.assertIn("0x92 停止: RES = 0x00", out)
 
     def test_spin(self):
-        code, out, _, _ = self._run(["spin", "--rpm", "30", "--seconds", "0.3"])
+        code, out, _, _ = self._run(["spin", "--rpm", "30", "--sec", "0.3"])
         self.assertEqual(code, 0, out)
         self.assertIn("[结果] 正常", out)
         self.assertIn("0x91 启动: RES = 0x00", out)
@@ -490,16 +490,16 @@ class CliSmokeTest(unittest.TestCase):
         self.assertIn("总耗时", out)
 
     def test_spin_ramp_flag(self):
-        code, out, _, _ = self._run(["spin", "--rpm", "20", "--seconds", "0.4", "--ramp", "0.1"])
+        code, out, _, _ = self._run(["spin", "--rpm", "20", "--sec", "0.4", "--ramp", "0.1"])
         self.assertEqual(code, 0, out)
         self.assertIn("缓启动    0.17 s(120 RPM/s)", out)
-        code, out, _, _ = self._run(["spin", "--rpm", "20", "--seconds", "0.2", "--ramp", "0"])
+        code, out, _, _ = self._run(["spin", "--rpm", "20", "--sec", "0.2", "--ramp", "0"])
         self.assertEqual(code, 0, out)
         self.assertIn("缓启动    不缓", out)
 
     def test_spin_accel_rate(self):
         code, out, _, _ = self._run(
-            ["spin", "--rpm", "120", "--seconds", "0.7", "--accel-rpm-s", "60", "--json"]
+            ["spin", "--rpm", "120", "--sec", "0.7", "--accel-rpm-s", "60", "--json"]
         )
         self.assertEqual(code, 0, out)
         payload = json.loads(out)
@@ -508,7 +508,7 @@ class CliSmokeTest(unittest.TestCase):
         self.assertAlmostEqual(payload["ramp_applied_s"], 0.7, places=6)  # 受运行时长截断
 
     def test_spin_json(self):
-        code, out, _, _ = self._run(["spin", "--rpm", "30", "--seconds", "0.3", "--json"])
+        code, out, _, _ = self._run(["spin", "--rpm", "30", "--sec", "0.3", "--json"])
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertTrue(payload["ok"])
@@ -523,19 +523,19 @@ class CliSmokeTest(unittest.TestCase):
         self.assertEqual(payload["samples"][-1]["cmd"], 0.0)
 
     def test_move_and_jog(self):
-        code, out, _, _ = self._run(["move", "--rad", "0.5", "--seconds", "0.3"])
+        code, out, _, _ = self._run(["move", "--rad", "0.5", "--sec", "0.3"])
         self.assertEqual(code, 0, out)
         self.assertIn("[结果] 正常", out)
-        code, out, _, _ = self._run(["jog", "--deg", "15", "--seconds", "0.3"])
+        code, out, _, _ = self._run(["jog", "--deg", "15", "--sec", "0.3"])
         self.assertEqual(code, 0, out)
 
     def test_torque(self):
-        code, out, _, _ = self._run(["torque", "--nm", "0.02", "--seconds", "0.2"])
+        code, out, _, _ = self._run(["torque", "--nm", "0.02", "--sec", "0.2"])
         self.assertEqual(code, 0, out)
         self.assertNotIn("轴几乎没动", out)
 
     def test_torque_below_friction_prints_hint(self):
-        code, out, _, _ = self._run(["torque", "--nm", "0.001", "--seconds", "0.2", "--ramp", "0"])
+        code, out, _, _ = self._run(["torque", "--nm", "0.001", "--sec", "0.2", "--ramp", "0"])
         self.assertEqual(code, 0, out)
         self.assertIn("轴几乎没动", out)
 
@@ -546,8 +546,8 @@ class CliSmokeTest(unittest.TestCase):
 
     def test_removed_flags_are_rejected(self):
         for argv in (
-            ["spin", "--rpm", "30", "--seconds", "1", "--run"],
-            ["spin", "--rpm", "30", "--seconds", "1", "--sim"],
+            ["spin", "--rpm", "30", "--sec", "1", "--run"],
+            ["spin", "--rpm", "30", "--sec", "1", "--sim"],
             ["status", "--dry-run"],
             ["safety"],
             ["plan", "speed", "--rpm", "30", "--duration", "200"],
@@ -560,7 +560,7 @@ class CliSmokeTest(unittest.TestCase):
     def test_missing_arguments_are_usage_errors(self):
         for argv in (
             ["spin", "--rpm", "30"],
-            ["spin", "--seconds", "1"],
+            ["spin", "--sec", "1"],
             ["move"],
             ["move", "--rad", "1", "--deg", "5"],
             ["torque"],

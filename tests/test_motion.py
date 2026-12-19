@@ -289,7 +289,7 @@ class RampTest(unittest.TestCase):
         """每拍目标只写一个控制周期的 Duration, 不能写整段剩余时长.
 
         电驱把 Duration 当作到达该目标的插值时间: 写整段剩余时长时, 目标被摊到整段
-        运行时长上缓慢逼近 (spin --rpm 400 --seconds 40 到最后几秒才接近 400 RPM).
+        运行时长上缓慢逼近 (spin --rpm 400 --sec 40 到最后几秒才接近 400 RPM).
         """
         drive, runner, client = make_runner()  # hz = 100 -> 10 ms
         report = runner.run(runner.plan_spin(60, 1.0, ramp_s=0.2))

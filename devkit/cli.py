@@ -680,13 +680,13 @@ def build_parser() -> argparse.ArgumentParser:
             f"  python devkit.py status                        # 只读体检(ID 1 / 1M / {DEFAULT_INTERFACE} / {DEFAULT_CHANNEL})\n"
             "  python devkit.py config get gear               # 别名读配置项(0x11 减速比)\n"
             "  python devkit.py config set 0x02 3000          # 改配置项\n"
-            "  python devkit.py spin --rpm 30 --seconds 2     # 速度模式(120 RPM/s 爬坡, 按转速缓停)\n"
-            "  python devkit.py spin --rpm 120 --seconds 2 --accel-rpm-s 60  # 更慢的爬坡\n"
-            "  python devkit.py spin --rpm 30 --seconds 2 --ramp 0   # 缓启动阶跃(缓停仍按斜率)\n"
-            "  python devkit.py spin --rpm 300 --seconds 2 --decel-rpm-s 60  # 更慢的缓停\n"
+            "  python devkit.py spin --rpm 30 --sec 2         # 速度模式(120 RPM/s 爬坡, 按转速缓停)\n"
+            "  python devkit.py spin --rpm 120 --sec 2 --accel-rpm-s 60      # 更慢的爬坡\n"
+            "  python devkit.py spin --rpm 30 --sec 2 --ramp 0       # 缓启动阶跃(缓停仍按斜率)\n"
+            "  python devkit.py spin --rpm 300 --sec 2 --decel-rpm-s 60      # 更慢的缓停\n"
             "  python devkit.py jog --deg 15                  # 相对当前位置转 15 度\n"
             "  python devkit.py move --rad 1.5                # 到绝对位置 1.5 rad(多圈)\n"
-            "  python devkit.py torque --nm 0.05 --seconds 0.2\n"
+            "  python devkit.py torque --nm 0.05 --sec 0.2\n"
             "  python devkit.py stop                          # 唯一能停车的帧\n"
             "  python devkit.py raw --hex \"84 00 11 00 00 00 00 00\"\n"
         ),
@@ -754,7 +754,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 运动
     p_spin = add(sub, "spin", cmd_motion, "速度模式运行(0x94); 默认按 120 RPM/s 爬坡, 缓停按实际转速")
     p_spin.add_argument("--rpm", type=float, required=True, help="目标输出轴转速, 负值为反转")
-    p_spin.add_argument("--seconds", type=float, required=True, help="运行秒数(含缓启动)")
+    p_spin.add_argument("--sec", dest="seconds", type=float, required=True, help="运行秒数(含缓启动)")
     p_spin.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
                         help=f"缓启动时长下限, 也是缓停止下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)")
     p_spin.add_argument("--accel-rpm-s", dest="accel", type=float, default=DEFAULT_ACCEL_RPM_S,
@@ -769,7 +769,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_torque = add(sub, "torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 停止时按实际转速缓减速")
     p_torque.add_argument("--nm", type=float, required=True,
                           help="目标力矩 N·m; 0.1 N·m 量级常低于静摩擦只出力不转, 空载约 0.3 N·m 起转")
-    p_torque.add_argument("--seconds", type=float, default=0.2, help="运行秒数(默认 0.2)")
+    p_torque.add_argument("--sec", dest="seconds", type=float, default=0.2, help="运行秒数(默认 0.2)")
     p_torque.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
                           help=f"缓启动秒数, 也是缓停止时长下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)")
     p_torque.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
@@ -784,7 +784,7 @@ def _add_target_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--rad", type=float, help="目标位置/增量, rad")
     group.add_argument("--deg", type=float, help="目标位置/增量, 度")
     group.add_argument("--turns", type=float, help="目标位置/增量, 圈")
-    parser.add_argument("--seconds", type=float, default=None, help="运动时长; 不给则按巡航转速推算")
+    parser.add_argument("--sec", dest="seconds", type=float, default=None, help="运动时长; 不给则按巡航转速推算")
     parser.add_argument("--rpm", type=float, default=None, help=f"巡航转速(默认 {DEFAULT_CRUISE_RPM:g} RPM)")
     parser.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
 

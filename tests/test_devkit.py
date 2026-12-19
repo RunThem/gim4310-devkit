@@ -369,9 +369,11 @@ class PlatformDefaultsTest(unittest.TestCase):
         transport = CanTransport()
         self.assertEqual(transport.interface, DEFAULT_INTERFACE)
         self.assertEqual(transport.channel, DEFAULT_CHANNEL)
+        self.assertEqual(transport.bitrate, 1_000_000)
         args = build_parser().parse_args(["version"])
         self.assertEqual(args.interface, DEFAULT_INTERFACE)
         self.assertEqual(args.channel, DEFAULT_CHANNEL)
+        self.assertEqual(args.bitrate, 1_000_000)
 
 
 class CliSmokeTest(unittest.TestCase):

@@ -2,7 +2,7 @@
 """GIM4310 电驱命令行工具入口.
 
 用法:
-    python devkit.py status                                # 只读体检(默认出厂链路: ID 1, 500 kbps)
+    python devkit.py status                                # 只读体检(默认: ID 1, 1 Mbps)
     python devkit.py config get gear                       # 读配置项
     python devkit.py config set 0x06 48                    # 写配置项
     python devkit.py spin --rpm 30 --seconds 2             # 速度模式(默认 0.5 s 缓起停)

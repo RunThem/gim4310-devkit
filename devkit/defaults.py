@@ -1,13 +1,14 @@
-"""出厂默认连接参数: 让常用命令零参数可用.
+"""默认连接参数: 让常用命令零参数可用.
 
-出厂默认: 电驱 CAN ID 1, 上位机 CAN ID 0, 500 kbps, GIM 协议. 命令行 `--id` /
+默认: 电驱 CAN ID 1, 上位机 CAN ID 0, 1 Mbps, GIM 协议. 命令行 `--id` /
 `--bitrate` / `--channel` / `--interface` 可逐项覆盖; 应答仲裁 ID(上位机 ID, 配置项
 `0x13`) 由 `GimClient.connect()` 从电驱自动读回, 不需要手填.
 
-CAN ID, 上位机 ID 与波特率只在重新上电时切换; `0x82` 刷新不会改变当前链路
-(实测, 见 docs/05 §4). 设备不在出厂链路时, 按实际回读值传 `--id` / `--bitrate`.
+CAN ID 与上位机 ID 只在重新上电时切换; 写 `0x18` 后立即切到新波特率 (0x83 应答
+可能超时); `0x82` 刷新不会改变当前链路 (实测, 见 docs/05 §4). 设备不在默认链路时,
+按实际回读值传 `--id` / `--bitrate`.
 
-波特率配置项 `0x18` 是编码而不是 bps 数值: 出厂值 5 实测对应 500 kbps
+波特率配置项 `0x18` 是编码而不是 bps 数值: 回读 `1000000` 实测对应 1 Mbps
 (详见 docs/03 §4).
 """
 
@@ -21,8 +22,8 @@ DEFAULT_DRIVE_ID = 0x001
 #: 上位机 CAN ID(应答仲裁 ID), 配置项 0x13; 出厂默认 0, 仅作自动读取失败时的兜底
 DEFAULT_HOST_ID = 0
 
-#: CAN 波特率 bps, 配置项 0x18; 出厂值 5 实测对应 500 kbps
-DEFAULT_BITRATE = 500_000
+#: CAN 波特率 bps; 默认 1 Mbps (配置项 0x18 = 1000000)
+DEFAULT_BITRATE = 1_000_000
 
 
 def default_interface_channel(platform: str | None = None) -> tuple[str, str]:

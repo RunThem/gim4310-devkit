@@ -27,13 +27,13 @@ SteadyWin GIM4310-10 关节电机与 GDS34 驱动板的公开资料整理, 面�
 |---|---|
 | 电驱 CAN ID | 1 (出厂默认) |
 | 上位机 CAN ID | 0, 即应答帧仲裁 ID |
-| 波特率 | 500 kbps (配置项 `0x18` 出厂值 5, 实测对应 500 kbps; 手册允许 ≤ 1 Mbps) |
+| 波特率 | 1 Mbps (配置项 `0x18` = 1000000, 实测对应 1 Mbps; 手册允许 ≤ 1 Mbps) |
 | 协议 | GIM (`0x1C` = 0) |
 | 帧格式 | 标准帧, 数据帧 8 字节 |
 
-修改 `0x12`/`0x13`/`0x18`/`0x1C` 后必须重新上电才切换当前链路; `0x82` 刷新不会切换 CAN ID 与应答 ID (实测). 回读的是存储值, 连接前按实际应答确认.
+修改 `0x12`/`0x13`/`0x1C` 后必须重新上电才切换当前链路; 写 `0x18` 后电驱立即切到新波特率 (0x83 应答可能超时, 实测), 主机按新速率重连核对. `0x82` 刷新不会切换 CAN ID 与应答 ID (实测). 回读的是存储值, 连接前按实际应答确认.
 
-`0x18` 是波特率编码, 不是 bps 数值: 出厂值 5 实测对应 500 kbps, 厂商 GUI 的 "5 对应 1 Mbps" 来自新一代协议产品, 不要套用; 1 Mbps 的写入值待确认, 见 [03-GIM 协议参考](docs/03-GIM协议参考.md) §4.
+`0x18` 是波特率编码, 不是 bps 数值: 回读 `1000000` 实测对应 1 Mbps, 编码规则厂商未公开; 写 `0x18` 后电驱立即切到新波特率 (0x83 应答可能超时), 主机按新速率重连验证, 见 [03-GIM 协议参考](docs/03-GIM协议参考.md) §4.
 
 ## 文档索引
 
@@ -58,13 +58,13 @@ python -m unittest discover -s tests
 python tools/check_punctuation.py --all
 ```
 
-`python-can` 在 `devkit/transport.py` 中延迟导入, 离线子命令与测试不打开 CAN 适配器; 连接真实设备时另需安装对应 CAN 驱动: Windows 默认 `pcan` / `PCAN_USBBUS1` (需 PEAK PCAN-Basic), Linux 默认 `socketcan` / `can0` (需先启用 `sudo ip link set can0 up type can bitrate 500000`).
+`python-can` 在 `devkit/transport.py` 中延迟导入, 离线子命令与测试不打开 CAN 适配器; 连接真实设备时另需安装对应 CAN 驱动: Windows 默认 `pcan` / `PCAN_USBBUS1` (需 PEAK PCAN-Basic), Linux 默认 `socketcan` / `can0` (需先启用 `sudo ip link set can0 up type can bitrate 1000000`). 命令行默认波特率 1 Mbps.
 
 ## 快速开始
 
 1. 断电接线. 6 pin 针序原厂图未更新, 先按 [02-接口与接线](docs/02-接口与接线.md) 核对再上电.
 2. 供电 12~48 V, 确认电压与极性. 出厂默认过压门限 40 V; 36 V 电池满电 42 V 高于该值, 先按 [04-联机与调试](docs/04-联机与调试.md) §2 配置再上满电电池.
-3. CAN 设为出厂默认 500 kbps (配置项 `0x18` = 5), 目标 ID 出厂默认 1 (重新上电后生效, 以实际应答为准).
+3. CAN 默认按 1 Mbps 连接 (配置项 `0x18` = 1000000), 目标 ID 出厂默认 1 (重新上电后生效, 以实际应答为准).
 4. 先只读: 读异常 (`B2`), 读版本 (`B1`), 再读配置项 `0x1C` 确认 GIM 协议.
 5. 需要运动时, 先读异常, 启动前发速度 0 覆盖残留指令; 停止只能用 `0x92`.
 
@@ -81,7 +81,7 @@ python tools/check_punctuation.py --all
 
 ## 参考实现
 
-根目录的 `devkit/` 是 Python 参考实现, 覆盖只读查询, 运动, 配置与任意帧发送, 用于复现本库结论; 命令行默认按出厂链路 (ID 1 / 上位机 0 / 500 kbps); 速度模式默认按 120 RPM/s 爬坡, 缓停按 120 RPM/s 随转速缩放, `--ramp`/`--accel-rpm-s`/`--decel-rpm-s` 可调. 文档本身不依赖它.
+根目录的 `devkit/` 是 Python 参考实现, 覆盖只读查询, 运动, 配置与任意帧发送, 用于复现本库结论; 命令行默认按 ID 1 / 上位机 0 / 1 Mbps 连接; 速度模式默认按 120 RPM/s 爬坡, 缓停按 120 RPM/s 随转速缩放, `--ramp`/`--accel-rpm-s`/`--decel-rpm-s` 可调. 文档本身不依赖它.
 
 ## 维护约定
 

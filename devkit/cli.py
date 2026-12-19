@@ -663,7 +663,7 @@ def _link_parent() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--id", dest="drive_id", type=_int_auto, default=argparse.SUPPRESS,
                    help="电驱 CAN ID(出厂默认 1)")
-    p.add_argument("--bitrate", type=_bitrate, default=argparse.SUPPRESS, help="波特率 500k / 1M / 500000(默认 500k)")
+    p.add_argument("--bitrate", type=_bitrate, default=argparse.SUPPRESS, help="波特率 500k / 1M / 1000000(默认 1M)")
     p.add_argument("--channel", default=argparse.SUPPRESS, help=f"适配器通道(默认 {DEFAULT_CHANNEL})")
     p.add_argument("--interface", default=argparse.SUPPRESS, help=f"python-can 后端(默认 {DEFAULT_INTERFACE})")
     p.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="单次应答超时秒数(默认 0.25)")
@@ -677,7 +677,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="SteadyWin GIM4310 电驱通信与控制工具(GIM 协议 rev2.2).",
         epilog=(
             "示例: \n"
-            f"  python devkit.py status                        # 只读体检(ID 1 / 500k / {DEFAULT_INTERFACE} / {DEFAULT_CHANNEL})\n"
+            f"  python devkit.py status                        # 只读体检(ID 1 / 1M / {DEFAULT_INTERFACE} / {DEFAULT_CHANNEL})\n"
             "  python devkit.py config get gear               # 别名读配置项(0x11 减速比)\n"
             "  python devkit.py config set 0x02 3000          # 改配置项\n"
             "  python devkit.py spin --rpm 30 --seconds 2     # 速度模式(120 RPM/s 爬坡, 按转速缓停)\n"

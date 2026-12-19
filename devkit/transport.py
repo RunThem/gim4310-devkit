@@ -9,7 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from .defaults import DEFAULT_CHANNEL, DEFAULT_INTERFACE
+from .defaults import DEFAULT_BITRATE, DEFAULT_CHANNEL, DEFAULT_INTERFACE
 from .errors import TransportError
 from .frames import FRAME_LEN
 
@@ -50,7 +50,7 @@ class CanTransport(Transport):
     def __init__(
         self,
         channel: str = DEFAULT_CHANNEL,
-        bitrate: int = 500_000,
+        bitrate: int = DEFAULT_BITRATE,
         interface: str = DEFAULT_INTERFACE,
     ) -> None:
         self.channel = channel

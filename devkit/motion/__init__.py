@@ -22,6 +22,7 @@ from .base import (
     TickStep,
 )
 from .events import (
+    CommandMode,
     CommandSent,
     Decel,
     EaseDownAborted,
@@ -35,6 +36,7 @@ from .events import (
     HoldModeStarted,
     Interrupt,
     MotionEvent,
+    MotionEventCallback,
     Neutralize,
     PlanStarted,
     Ramp,
@@ -93,7 +95,7 @@ from .hold import (
     HoldReport,
     hold_target,
 )
-from .move import DEFAULT_CRUISE_RPM, MIN_MOVE_S, MoveMode, MovePlan
+from .move import DEFAULT_CRUISE_RPM, MIN_MOVE_S, MoveMode, MovePlan, MoveReport
 from .runner import MotionRunner
 from .spin import SpinMode, SpinPlan, SpinReport
 from .torque import TorqueMode, TorquePlan, TorqueReport
@@ -116,8 +118,10 @@ __all__ = [
     "RampedReport",
     "RunWindow",
     "Sample",
+    "CommandMode",
     "Event",
     "MotionEvent",
+    "MotionEventCallback",
     "PlanStarted",
     "Neutralize",
     "Enable",
@@ -146,6 +150,7 @@ __all__ = [
     "SpinReport",
     "MoveMode",
     "MovePlan",
+    "MoveReport",
     "TorqueMode",
     "TorquePlan",
     "TorqueReport",

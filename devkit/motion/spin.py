@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from .base import (
     MotionMode,
     MotionPlan,
-    MotionReport,
     RampedReport,
     RunWindow,
     Sample,
@@ -39,6 +38,7 @@ class SpinPlan(MotionPlan):
 
 @dataclass
 class SpinReport(RampedReport):
+    target_rpm: float | None = None   # 目标输出轴转速
     accel_rpm_s: float | None = None  # 速度模式使用的缓启动加速度
 
     def _accel_note(self) -> str | None:
@@ -47,7 +47,11 @@ class SpinReport(RampedReport):
         return None
 
     def detail_fields(self) -> dict:
-        return {**super().detail_fields(), "accel_rpm_s": self.accel_rpm_s}
+        return {
+            **super().detail_fields(),
+            "target_rpm": self.target_rpm,
+            "accel_rpm_s": self.accel_rpm_s,
+        }
 
 
 class SpinMode(MotionMode):
@@ -89,7 +93,7 @@ class SpinMode(MotionMode):
         p.add_argument("--sec", dest="seconds", type=float, required=True, help="运行秒数(含缓启动)")
         p.add_argument(
             "--ramp", type=float, default=DEFAULT_RAMP_S,
-            help=f"缓启动时长下限, 也是缓停止下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)",
+            help=f"缓启动时长下限, 也是缓停止下限(默认 {DEFAULT_RAMP_S:g}; 必须大于 0)",
         )
         p.add_argument(
             "--accel-rpm-s", dest="accel", type=float, default=DEFAULT_ACCEL_RPM_S,
@@ -113,15 +117,16 @@ class SpinMode(MotionMode):
         )
 
     @classmethod
-    def resolve(cls, plan: SpinPlan, first: Sample) -> RunWindow:
-        return RunWindow(target=plan.rpm, duration_s=(plan.duration_ms or 0) / 1000.0)
+    def resolve(cls, plan: SpinPlan, first: Sample, report: SpinReport) -> RunWindow:
+        report.target_rpm = plan.rpm
+        return RunWindow(duration_s=(plan.duration_ms or 0) / 1000.0)
 
     @classmethod
     def execute(
         cls,
         rt,
         plan: SpinPlan,
-        report: MotionReport,
+        report: SpinReport,
         window: RunWindow,
         t0: float,
     ) -> None:
@@ -133,10 +138,9 @@ class SpinMode(MotionMode):
         report.ramp_target_s = wanted
         report.ramp_applied_s = applied
         report.accel_rpm_s = plan.accel_rpm_s
-        rt.run_ramped(
+        rt.run_ramped_speed(
             report,
-            command_mode="speed",
-            target=plan.rpm,
+            target_rpm=plan.rpm,
             duration_s=duration_s,
             applied_s=applied,
             t0=t0,
@@ -144,10 +148,9 @@ class SpinMode(MotionMode):
 
     @classmethod
     def stop(cls, rt, plan: SpinPlan, report: SpinReport, t0: float) -> None:
-        rpm = rt.current_rpm()
-        if rpm is None:
-            rpm = report.rpm_before_stop
-        start_rpm = rpm if rpm is not None else (report.last_command or 0.0)
+        start_rpm = rt.stop_start_rpm(
+            report, default_rpm=report.last_command_rpm or 0.0
+        )
         rt.speed_stop(
             report,
             t0,

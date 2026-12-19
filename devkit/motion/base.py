@@ -13,10 +13,16 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, ClassVar
 
-from .. import frames
 from ..models import Feedback
 from .common import ENABLE_HOLD_MS
-from .events import ErrorOccurred, Hold, Neutralize
+from .events import (
+    CommandMode,
+    CommandSent,
+    ErrorOccurred,
+    Hold,
+    Interrupt,
+    Neutralize,
+)
 
 if TYPE_CHECKING:
     from .runtime import MotionRuntime
@@ -31,18 +37,27 @@ class Sample:
     angle_rad: float | None
     temp_c: float | None
     iq_a: float | None
-    command: float | None = None  # 本拍下发的目标值(RPM 或 N·m)
-    command_mode: str | None = None  # "speed" / "torque"
+    command_rpm: float | None = None      # 本拍下发的速度目标(RPM)
+    command_nm: float | None = None       # 本拍下发的力矩目标(N·m)
+    command_mode: CommandMode | None = None
+
+    def record_speed_command(self, command_rpm: float) -> None:
+        self.command_mode = CommandMode.SPEED
+        self.command_rpm = command_rpm
+
+    def record_torque_command(self, command_nm: float) -> None:
+        self.command_mode = CommandMode.TORQUE
+        self.command_nm = command_nm
 
 
 @dataclass
 class TickContext:
     """一拍节拍的上下文."""
 
-    now: float          # 本拍开始时刻(秒)
-    elapsed: float      # 距节拍起点时长(秒)
-    dt: float           # 与上一拍的间隔(秒), 首拍为 0
-    index: int          # 拍号, 从 0 开始
+    now_s: float          # 本拍开始时刻(秒)
+    elapsed_s: float      # 距节拍起点时长(秒)
+    dt_s: float           # 与上一拍的间隔(秒), 首拍为 0
+    index: int            # 拍号, 从 0 开始
 
 
 @dataclass
@@ -53,15 +68,10 @@ class TickResult:
     done: bool = False
 
 
-SendCommand = Callable[[str, float, int | None], frames.Feedback]
-TickStep = Callable[[TickContext, SendCommand], TickResult]
-
-
 @dataclass(frozen=True)
 class RunWindow:
     """模式解算出的运行窗口."""
 
-    target: float                 # 报告里的目标值(RPM / rad / N·m)
     duration_s: float | None      # 运行时长(秒); None 表示直到 Ctrl-C
 
 
@@ -83,6 +93,12 @@ def _res(value: int | None) -> str:
     return "-" if value is None else f"0x{value:02X}"
 
 
+def _sample_command(sample: Sample) -> float | None:
+    if sample.command_mode is CommandMode.TORQUE:
+        return sample.command_nm
+    return sample.command_rpm
+
+
 @dataclass
 class MotionReport:
     """所有模式共享的执行报告."""
@@ -91,7 +107,6 @@ class MotionReport:
     describe: str
     executed: bool = False
     duration_s: float = 0.0
-    target: float | None = None
     res_neutral: int | None = None
     res_start: int | None = None
     res_hold: int | None = None
@@ -101,7 +116,8 @@ class MotionReport:
     samples: list[Sample] = field(default_factory=list)
     stop_res: list[int] = field(default_factory=list)
     total_s: float = 0.0                # 从主指令发出到停止的总耗时
-    last_command: float | None = None    # 最近一次下发的目标值(RPM 或 N·m)
+    last_command_rpm: float | None = None  # 最近一次速度目标(RPM)
+    last_command_nm: float | None = None   # 最近一次力矩目标(N·m)
     fault_before: int | None = None
     fault_after: int | None = None
     rpm_before_stop: float | None = None
@@ -177,7 +193,6 @@ class MotionReport:
             "executed": self.executed,
             "ok": self.ok,
             "duration_s": round(self.duration_s, 3),
-            "target": self.target,
         }
         payload.update(self.detail_fields())
         payload.update({
@@ -215,8 +230,10 @@ class MotionReport:
                     "angle_rad": s.angle_rad,
                     "temp_c": s.temp_c,
                     "iq_a": s.iq_a,
-                    "cmd": None if s.command is None else round(s.command, 4),
-                    "cmd_mode": s.command_mode,
+                    "cmd": None
+                    if _sample_command(s) is None
+                    else round(_sample_command(s), 4),
+                    "cmd_mode": None if s.command_mode is None else s.command_mode.value,
                 }
                 for s in self.samples
             ],
@@ -324,11 +341,52 @@ class RampedReport(DecelReport):
         return "首拍反馈" if self.ramp_s else "指令反馈"
 
 
+class SetpointChannel:
+    """一拍节拍内的控制帧下发通道: 按模式更新 typed 目标并做首拍记账."""
+
+    def __init__(
+        self,
+        rt: MotionRuntime,
+        report: MotionReport,
+        *,
+        start_s: float,
+        book_first: bool,
+    ) -> None:
+        self._rt = rt
+        self._report = report
+        self._start_s = start_s
+        self._first = book_first
+
+    def speed(self, target_rpm: float, duration_ms: int | None = None) -> Feedback:
+        feedback = self._rt.send_speed(target_rpm, duration_ms)
+        self._report.last_command_rpm = target_rpm
+        self._book(feedback)
+        return feedback
+
+    def torque(self, torque_nm: float, duration_ms: int | None = None) -> Feedback:
+        feedback = self._rt.send_torque(torque_nm, duration_ms)
+        self._report.last_command_nm = torque_nm
+        self._book(feedback)
+        return feedback
+
+    def _book(self, feedback: Feedback) -> None:
+        if self._first:
+            self._report.feedback = feedback
+            self._report.res_command = feedback.res_code
+            self._rt.emit(CommandSent(feedback=feedback, t0=self._start_s))
+            self._first = False
+
+
+SendCommand = SetpointChannel
+TickStep = Callable[[TickContext, SendCommand], TickResult]
+
+
 class MotionMode(ABC):
     """一个运动模式的接口: 计划, CLI 参数与展示, 控制, 停止, 报告."""
 
     kind: ClassVar[str] = ""
     report_type: ClassVar[type[MotionReport]] = MotionReport
+    interrupt_is_normal_exit: ClassVar[bool] = False
 
     # --- CLI: 子命令, 参数与计划 ---------------------------------------------
     @classmethod
@@ -349,27 +407,29 @@ class MotionMode(ABC):
     # --- 执行: 运行窗口, 覆盖与保持, 每拍控制, 停止策略 -----------------------
     @classmethod
     @abstractmethod
-    def resolve(cls, plan: MotionPlan, first: Sample) -> RunWindow:
-        """按首拍样本解算运行窗口."""
+    def resolve(
+        cls, plan: MotionPlan, first: Sample, report: MotionReport
+    ) -> RunWindow:
+        """按首拍样本解算运行窗口, 并把本模式的目标写入报告."""
 
     @classmethod
-    def idle_command(cls) -> tuple[str, float]:
-        """启动前后保持/覆盖用的空闲指令, 返回 (指令模式, 目标值)."""
-        return "speed", 0.0
+    def idle_mode(cls) -> CommandMode:
+        """启动前后保持/覆盖用的空闲指令模式(目标恒为 0)."""
+        return CommandMode.SPEED
 
     @classmethod
     def neutralize(cls, rt: MotionRuntime, plan: MotionPlan, report: MotionReport) -> None:
         """启动前覆盖残留指令."""
-        command_mode, value = cls.idle_command()
-        feedback = rt.send_command(command_mode, value, ENABLE_HOLD_MS)
+        command_mode = cls.idle_mode()
+        feedback = rt.send_zero(command_mode, ENABLE_HOLD_MS)
         report.res_neutral = feedback.res_code
         rt.emit(Neutralize(res=report.res_neutral, mode=command_mode))
 
     @classmethod
     def hold(cls, rt: MotionRuntime, plan: MotionPlan, report: MotionReport) -> None:
         """启动后按空闲指令保持."""
-        command_mode, value = cls.idle_command()
-        feedback = rt.send_command(command_mode, value, ENABLE_HOLD_MS)
+        command_mode = cls.idle_mode()
+        feedback = rt.send_zero(command_mode, ENABLE_HOLD_MS)
         report.res_hold = feedback.res_code
         rt.emit(Hold(res=report.res_hold, mode=command_mode))
 
@@ -397,5 +457,8 @@ class MotionMode(ABC):
 
     @classmethod
     def on_interrupt(cls, rt: MotionRuntime, report: MotionReport) -> None:
+        if cls.interrupt_is_normal_exit:
+            rt.emit(Interrupt())
+            return
         report.error = "用户中断(Ctrl-C)"
         rt.emit(ErrorOccurred(message=report.error))

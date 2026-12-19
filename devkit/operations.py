@@ -201,14 +201,14 @@ def _insert_derived(
     return merged
 
 
-def status(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None) -> ReadingsResult:
+def status(client: GimClient, args: argparse.Namespace) -> ReadingsResult:
     readings = client.snapshot(full=args.full)
     return ReadingsResult(
         _insert_derived(readings, _derived_readings(client.machine_params()))
     )
 
 
-def read(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None) -> ReadingsResult:
+def read(client: GimClient, args: argparse.Namespace) -> ReadingsResult:
     """version / fault / indicator 共用."""
     if args.command == "fault":
         readings = [client.read_fault()]
@@ -247,7 +247,7 @@ def _readback_after_write(
         )
 
 
-def config(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None):
+def config(client: GimClient, args: argparse.Namespace):
     """config get/set/dump/refresh/reset."""
     action = args.action
     if action == "get":
@@ -275,7 +275,7 @@ def config(client: GimClient, args: argparse.Namespace, presenter: Presenter | N
     raise ConfigError(f"未知 config 动作: {action}")  # pragma: no cover
 
 
-def param(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None):
+def param(client: GimClient, args: argparse.Namespace):
     """param get/set/dump."""
     action = args.action
     if action == "get":
@@ -292,13 +292,13 @@ def param(client: GimClient, args: argparse.Namespace, presenter: Presenter | No
 
 
 # --- 安全帧与 raw -------------------------------------------------------------
-def stop(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None) -> StopResult:
+def stop(client: GimClient, args: argparse.Namespace) -> StopResult:
     ack = client.stop()
     rpm = client.indicator(IND_OUTPUT_RPM)
     return StopResult(ack=ack, rpm_after=rpm)
 
 
-def raw(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None) -> RawResult:
+def raw(client: GimClient, args: argparse.Namespace) -> RawResult:
     frame = bytes(args.hex)
     if len(frame) != frames.FRAME_LEN:
         raise ConfigError(f"帧必须为 8 字节, 实际 {len(frame)} 字节")

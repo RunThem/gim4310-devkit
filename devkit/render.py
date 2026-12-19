@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import TextIO
+from dataclasses import dataclass
+from typing import Callable, TextIO
 
 from . import frames
 from .client import Ack, Reading
 from .motion import (
+    CommandMode,
     CommandSent,
     Decel,
     EaseDownAborted,
@@ -40,8 +42,14 @@ from .operations import (
 LIVE_FORMAT = "  t=%5.2fs  rpm=%8.2f  angle=%9.4f rad  temp=%5.1f C  iq=%6.3f A"
 
 
-def _idle_command_label(mode: str) -> str:
-    return "0x93 力矩 0" if mode == "torque" else "0x94 速度 0"
+_IDLE_LABELS = {
+    CommandMode.SPEED: "0x94 速度 0",
+    CommandMode.TORQUE: "0x93 力矩 0",
+}
+
+
+def _idle_command_label(mode: CommandMode) -> str:
+    return _IDLE_LABELS[CommandMode(mode)]
 
 
 # --- 格式化与负载 ------------------------------------------------------------
@@ -203,7 +211,7 @@ class TerminalPresenter:
         self._say(text)
 
     def _decel(self, event: Decel) -> None:
-        if event.mode == "speed":
+        if CommandMode(event.mode) is CommandMode.SPEED:
             self._say(
                 f"  缓停止 {event.seconds:.2f} s: {event.from_rpm:+.1f} RPM -> 0 "
                 f"({event.rate_rpm_s:g} RPM/s)"
@@ -239,6 +247,57 @@ class TerminalPresenter:
 
 
 # --- 结果渲染适配器 ----------------------------------------------------------
+@dataclass(frozen=True)
+class _ResultHandler:
+    """结果类型对应的文本方法与 JSON 负载/缩进, 两个渲染器共用一张表."""
+
+    text_method: str
+    payload: Callable[[object], tuple[dict, int | None]]
+
+
+def _readings_result_payload(result: ReadingsResult) -> tuple[dict, int | None]:
+    return {
+        "ok": result.ok,
+        "readings": [reading_payload(reading) for reading in result.readings],
+    }, 2
+
+
+def _write_result_payload(result: WriteResult) -> tuple[dict, int | None]:
+    payload = ack_payload(result.ack)
+    if result.readback is not None:
+        payload["readback"] = reading_payload(result.readback)
+    if result.note:
+        payload["note"] = result.note
+    return payload, 2
+
+
+def _stop_result_payload(result: StopResult) -> tuple[dict, int | None]:
+    return {**ack_payload(result.ack), "rpm_after": result.rpm_after}, 2
+
+
+def _raw_result_payload(result: RawResult) -> tuple[dict, int | None]:
+    exchange = result.exchange
+    return {
+        "ok": exchange.reply is not None,
+        "request": exchange.request_hex,
+        "reply": exchange.reply_hex,
+        "latency_ms": exchange.latency_ms,
+    }, 2
+
+
+def _motion_result_payload(result: MotionResult) -> tuple[dict, int | None]:
+    return result.report.to_dict(), None
+
+
+_RESULT_HANDLERS: dict[type, _ResultHandler] = {
+    ReadingsResult: _ResultHandler("_readings", _readings_result_payload),
+    WriteResult: _ResultHandler("_write", _write_result_payload),
+    StopResult: _ResultHandler("_stop", _stop_result_payload),
+    RawResult: _ResultHandler("_raw", _raw_result_payload),
+    MotionResult: _ResultHandler("_motion", _motion_result_payload),
+}
+
+
 class TextRenderer:
     """文本结果渲染器: 元信息, 读数与报告写同一输出流."""
 
@@ -265,21 +324,13 @@ class TextRenderer:
         return TerminalPresenter(self.stream)
 
     def render(self, result) -> None:
-        if isinstance(result, ReadingsResult):
-            self._readings(result.readings)
-        elif isinstance(result, WriteResult):
-            self._write(result)
-        elif isinstance(result, StopResult):
-            self._stop(result)
-        elif isinstance(result, RawResult):
-            self._raw(result)
-        elif isinstance(result, MotionResult):
-            for line in result.report.text_lines():
-                print(line, file=self.stream)
-        else:  # pragma: no cover
+        handler = _RESULT_HANDLERS.get(type(result))
+        if handler is None:  # pragma: no cover
             raise TypeError(f"未知结果类型: {type(result).__name__}")
+        getattr(self, handler.text_method)(result)
 
-    def _readings(self, readings: list[Reading]) -> None:
+    def _readings(self, result: ReadingsResult) -> None:
+        readings = result.readings
         for reading in readings:
             if reading.error:
                 print(f"  × {reading.name}: {reading.error}", file=self.stream)
@@ -359,6 +410,10 @@ class TextRenderer:
         if exchange.latency_ms is not None:
             print(f"  往返: {exchange.latency_ms:.2f} ms", file=self.stream)
 
+    def _motion(self, result: MotionResult) -> None:
+        for line in result.report.text_lines():
+            print(line, file=self.stream)
+
 
 class JsonRenderer:
     """JSON 结果渲染器: 结果走 stdout, 元信息走 stderr, 实时事件丢弃."""
@@ -391,39 +446,11 @@ class JsonRenderer:
         return NullPresenter()
 
     def render(self, result) -> None:
-        if isinstance(result, ReadingsResult):
-            payload = {
-                "ok": result.ok,
-                "readings": [reading_payload(reading) for reading in result.readings],
-            }
-            self._dump(payload, indent=2)
-        elif isinstance(result, WriteResult):
-            payload = ack_payload(result.ack)
-            if result.readback is not None:
-                payload["readback"] = reading_payload(result.readback)
-            if result.note:
-                payload["note"] = result.note
-            self._dump(payload, indent=2)
-        elif isinstance(result, StopResult):
-            self._dump(
-                {**ack_payload(result.ack), "rpm_after": result.rpm_after},
-                indent=2,
-            )
-        elif isinstance(result, RawResult):
-            exchange = result.exchange
-            self._dump(
-                {
-                    "ok": exchange.reply is not None,
-                    "request": exchange.request_hex,
-                    "reply": exchange.reply_hex,
-                    "latency_ms": exchange.latency_ms,
-                },
-                indent=2,
-            )
-        elif isinstance(result, MotionResult):
-            self._dump(result.report.to_dict(), indent=None)
-        else:  # pragma: no cover
+        handler = _RESULT_HANDLERS.get(type(result))
+        if handler is None:  # pragma: no cover
             raise TypeError(f"未知结果类型: {type(result).__name__}")
+        payload, indent = handler.payload(result)
+        self._dump(payload, indent=indent)
 
     def _dump(self, payload: dict, *, indent: int | None) -> None:
         print(

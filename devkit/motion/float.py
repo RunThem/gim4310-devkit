@@ -23,13 +23,14 @@ from .common import (
     DEFAULT_DECEL_RPM_S,
     DEFAULT_RAMP_S,
     ENABLE_HOLD_MS,
+    add_duration_and_stop_args,
     check_optional_max_rpm,
     check_rate,
     check_ramp,
     finite,
     optional_duration_ms,
 )
-from .events import FloatModeStarted, FloatStateChanged, Interrupt, Neutralize
+from .events import CommandMode, FloatModeStarted, FloatStateChanged, Neutralize
 
 #: 零重力漂浮模式: 待机/手拨时 0x93 保持 0 N·m, 松手后主动缓降的默认斜率与控制频率
 DEFAULT_FLOAT_DECAY_RPM_S = 5.0
@@ -83,34 +84,34 @@ class FloatController:
     def __init__(self) -> None:
         self.state = "idle"
         self.ref_rpm = 0.0
-        self.peak_mag = 0.0
+        self.peak_mag_rpm = 0.0
         self.peak_sign = 0
         self.filtered_rpm = 0.0
-        self.min_mag = 0.0
-        self.torque_cmd = 0.0
+        self.min_mag_rpm = 0.0
+        self.torque_cmd_nm = 0.0
         self._hist: list[float] = []
-        self._prev_raw: float | None = None
-        self._prev_mag: float | None = None
+        self._prev_raw_rpm: float | None = None
+        self._prev_mag_rpm: float | None = None
         self._decline_count = 0
         self._interfere_count = 0
         self._decay_ticks = 0
         self._plateau_count = 0
-        self._prev_post_mag: float | None = None
+        self._prev_post_mag_rpm: float | None = None
 
     def _set_driven(self, rpm: float) -> None:
         self.state = "driven"
-        self.peak_mag = abs(rpm)
+        self.peak_mag_rpm = abs(rpm)
         self.peak_sign = 1 if rpm > 0 else (-1 if rpm < 0 else 0)
         self._decline_count = 0
         self._interfere_count = 0
         self._plateau_count = 0
-        self._prev_post_mag = None
+        self._prev_post_mag_rpm = None
 
     def _set_free(self, mag: float) -> None:
         self.state = "free"
-        self.min_mag = mag
+        self.min_mag_rpm = mag
         self._plateau_count = 0
-        self._prev_post_mag = mag
+        self._prev_post_mag_rpm = mag
         self._decline_count = 0
         self._interfere_count = 0
         self.ref_rpm = 0.0
@@ -125,106 +126,111 @@ class FloatController:
         dt_s: float,
         decay_rpm_s: float,
         max_rpm: float | None = None,
-    ) -> tuple[str, float]:
-        """推进一拍, 返回 (控制模式 "torque", 目标力矩 N·m)."""
-        measured = float(measured_rpm)
-        if not math.isfinite(measured):
-            measured = 0.0
-        dt = max(0.0, float(dt_s))
-        prev_raw = self._prev_raw
-        self._prev_raw = measured
-        self._hist.append(measured)
+    ) -> float:
+        """推进一拍, 返回目标力矩 N·m(本模式始终使用 0x93 力矩模式)."""
+        measured_rpm_value = float(measured_rpm)
+        if not math.isfinite(measured_rpm_value):
+            measured_rpm_value = 0.0
+        dt_s = max(0.0, float(dt_s))
+        prev_raw_rpm = self._prev_raw_rpm
+        self._prev_raw_rpm = measured_rpm_value
+        self._hist.append(measured_rpm_value)
         if len(self._hist) > 3:
             self._hist.pop(0)
         if len(self._hist) < 3:
-            return "torque", 0.0
+            return 0.0
 
-        filtered = self._median3()
-        self.filtered_rpm = filtered
-        mag = abs(filtered)
-        sign = 1 if filtered > 0 else (-1 if filtered < 0 else 0)
-        decay_step = max(0.0, float(decay_rpm_s) * dt)
+        filtered_rpm = self._median3()
+        self.filtered_rpm = filtered_rpm
+        mag_rpm = abs(filtered_rpm)
+        sign = 1 if filtered_rpm > 0 else (-1 if filtered_rpm < 0 else 0)
+        decay_step_rpm = max(0.0, float(decay_rpm_s) * dt_s)
 
         if self.state == "idle":
-            if mag >= FLOAT_START_RPM:
-                self._set_driven(filtered)
+            if mag_rpm >= FLOAT_START_RPM:
+                self._set_driven(filtered_rpm)
         elif self.state == "driven":
-            if mag <= FLOAT_STOP_RPM:
+            if mag_rpm <= FLOAT_STOP_RPM:
                 self.state = "idle"
-                self.peak_mag = 0.0
+                self.peak_mag_rpm = 0.0
                 self.peak_sign = 0
                 self._decline_count = 0
             elif sign and sign != self.peak_sign:
-                self._set_driven(filtered)
+                self._set_driven(filtered_rpm)
             else:
-                if mag > self.peak_mag:
-                    self.peak_mag = mag
+                if mag_rpm > self.peak_mag_rpm:
+                    self.peak_mag_rpm = mag_rpm
                     self.peak_sign = sign or self.peak_sign
-                if self._prev_mag is not None:
-                    if mag <= self._prev_mag - FLOAT_RELEASE_EPS_RPM:
+                if self._prev_mag_rpm is not None:
+                    if mag_rpm <= self._prev_mag_rpm - FLOAT_RELEASE_EPS_RPM:
                         self._decline_count += 1
-                    elif mag >= self._prev_mag + FLOAT_RELEASE_EPS_RPM:
+                    elif mag_rpm >= self._prev_mag_rpm + FLOAT_RELEASE_EPS_RPM:
                         self._decline_count = 0
                 if (
-                    self.peak_mag - mag >= FLOAT_RELEASE_DROP_RPM
+                    self.peak_mag_rpm - mag_rpm >= FLOAT_RELEASE_DROP_RPM
                     and self._decline_count >= FLOAT_RELEASE_DECLINE_SAMPLES
                 ):
                     self.state = "decay"
-                    ref = measured
-                    if prev_raw is not None:
-                        ref = measured + 0.5 * (measured - prev_raw)
-                    self.ref_rpm = ref
+                    ref_rpm = measured_rpm_value
+                    if prev_raw_rpm is not None:
+                        ref_rpm = measured_rpm_value + 0.5 * (
+                            measured_rpm_value - prev_raw_rpm
+                        )
+                    self.ref_rpm = ref_rpm
                     self._interfere_count = 0
                     self._decay_ticks = 0
         elif self.state == "decay":
             self._decay_ticks += 1
-            if mag <= FLOAT_STOP_RPM:
+            if mag_rpm <= FLOAT_STOP_RPM:
                 self.state = "idle"
                 self.ref_rpm = 0.0
                 self._interfere_count = 0
             else:
-                tolerance = max(FLOAT_RELEASE_ERROR_RPM, 3.0 * decay_step)
+                tolerance_rpm = max(
+                    FLOAT_RELEASE_ERROR_RPM, 3.0 * decay_step_rpm
+                )
                 speed_far = (
                     self._decay_ticks > FLOAT_DECAY_GRACE_SAMPLES
                     and abs(self.ref_rpm) >= FLOAT_ERROR_MIN_REF_RPM
-                    and abs(measured - self.ref_rpm) > tolerance
+                    and abs(measured_rpm_value - self.ref_rpm) > tolerance_rpm
                 )
                 if speed_far:
                     self._interfere_count += 1
                     if self._interfere_count >= FLOAT_INTERFERE_SAMPLES:
-                        self._set_free(mag)
+                        self._set_free(mag_rpm)
                 else:
                     self._interfere_count = 0
         elif self.state == "free":
-            if mag <= FLOAT_STOP_RPM:
+            if mag_rpm <= FLOAT_STOP_RPM:
                 self.state = "idle"
-                self.min_mag = 0.0
+                self.min_mag_rpm = 0.0
                 self._plateau_count = 0
-                self._prev_post_mag = None
+                self._prev_post_mag_rpm = None
             else:
-                if mag < self.min_mag:
-                    self.min_mag = mag
+                if mag_rpm < self.min_mag_rpm:
+                    self.min_mag_rpm = mag_rpm
                 if (
-                    self._prev_post_mag is not None
-                    and abs(mag - self._prev_post_mag) <= FLOAT_PLATEAU_EPS_RPM
+                    self._prev_post_mag_rpm is not None
+                    and abs(mag_rpm - self._prev_post_mag_rpm)
+                    <= FLOAT_PLATEAU_EPS_RPM
                 ):
                     self._plateau_count += 1
                 else:
                     self._plateau_count = 0
-                self._prev_post_mag = mag
+                self._prev_post_mag_rpm = mag_rpm
                 if (
-                    mag >= self.min_mag + FLOAT_REARM_RISE_RPM
+                    mag_rpm >= self.min_mag_rpm + FLOAT_REARM_RISE_RPM
                     or self._plateau_count >= FLOAT_PLATEAU_SAMPLES
                 ):
-                    self._set_driven(filtered)
+                    self._set_driven(filtered_rpm)
 
-        self._prev_mag = mag
-        desired = 0.0
+        self._prev_mag_rpm = mag_rpm
+        desired_nm = 0.0
         if self.state == "decay":
-            if self.ref_rpm > decay_step:
-                self.ref_rpm -= decay_step
-            elif self.ref_rpm < -decay_step:
-                self.ref_rpm += decay_step
+            if self.ref_rpm > decay_step_rpm:
+                self.ref_rpm -= decay_step_rpm
+            elif self.ref_rpm < -decay_step_rpm:
+                self.ref_rpm += decay_step_rpm
             else:
                 self.ref_rpm = 0.0
             if max_rpm is not None:
@@ -232,23 +238,26 @@ class FloatController:
                 self.ref_rpm = max(-limit, min(limit, self.ref_rpm))
             if self.ref_rpm != 0:
                 direction = 1.0 if self.ref_rpm > 0 else -1.0
-                error = direction * (self.ref_rpm - filtered)
-                mag_t = (
-                    FLOAT_DECAY_FF_NM + FLOAT_DECAY_KP_NM_PER_RPM * error
+                error_rpm = direction * (self.ref_rpm - filtered_rpm)
+                mag_nm = (
+                    FLOAT_DECAY_FF_NM + FLOAT_DECAY_KP_NM_PER_RPM * error_rpm
                 )
-                mag_t = max(
+                mag_nm = max(
                     -FLOAT_DECAY_MAX_TORQUE_NM,
-                    min(FLOAT_DECAY_MAX_TORQUE_NM, mag_t),
+                    min(FLOAT_DECAY_MAX_TORQUE_NM, mag_nm),
                 )
-                desired = direction * mag_t
+                desired_nm = direction * mag_nm
 
-        max_delta = FLOAT_TORQUE_SLEW_NM_PER_S * dt
-        if max_delta > 0:
-            delta = max(-max_delta, min(max_delta, desired - self.torque_cmd))
-            self.torque_cmd += delta
-        elif desired == 0:
-            self.torque_cmd = 0.0
-        return "torque", self.torque_cmd
+        max_delta_nm = FLOAT_TORQUE_SLEW_NM_PER_S * dt_s
+        if max_delta_nm > 0:
+            delta_nm = max(
+                -max_delta_nm,
+                min(max_delta_nm, desired_nm - self.torque_cmd_nm),
+            )
+            self.torque_cmd_nm += delta_nm
+        elif desired_nm == 0:
+            self.torque_cmd_nm = 0.0
+        return self.torque_cmd_nm
 
 
 @dataclass(frozen=True)
@@ -290,6 +299,7 @@ class FloatReport(DecelReport):
 class FloatMode(MotionMode):
     kind = "float"
     report_type = FloatReport
+    interrupt_is_normal_exit = True
 
     @classmethod
     def plan(
@@ -336,16 +346,11 @@ class FloatMode(MotionMode):
             "--decay-rpm-s", dest="decay", type=float, default=DEFAULT_FLOAT_DECAY_RPM_S,
             help=f"松手后参考缓降斜率 RPM/s(默认 {DEFAULT_FLOAT_DECAY_RPM_S:g})",
         )
-        p.add_argument("--sec", dest="seconds", type=float, default=None,
-                       help="最长运行秒数; 不给则直到 Ctrl-C")
-        p.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                       help=f"退出时缓停时长下限(默认 {DEFAULT_RAMP_S:g})")
-        p.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
-                       help=f"退出时缓停减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g})")
-        p.add_argument("--max-rpm", dest="max_rpm", type=float, default=None,
-                       help="缓降参考转速上限 RPM; 不给则按 0x02/0x11 推算")
-        p.add_argument("--hz", type=float, default=DEFAULT_FLOAT_HZ,
-                       help=f"控制/监视频率(默认 {DEFAULT_FLOAT_HZ:g})")
+        add_duration_and_stop_args(
+            p,
+            hz_default=DEFAULT_FLOAT_HZ,
+            max_rpm_help="缓降参考转速上限 RPM; 不给则按 0x02/0x11 推算",
+        )
         p.set_defaults(motion_mode=cls)
 
     @classmethod
@@ -359,22 +364,22 @@ class FloatMode(MotionMode):
         )
 
     @classmethod
-    def resolve(cls, plan: FloatPlan, first: Sample) -> RunWindow:
+    def resolve(cls, plan: FloatPlan, first: Sample, report: FloatReport) -> RunWindow:
         duration_s = None if plan.duration_ms is None else plan.duration_ms / 1000.0
-        return RunWindow(target=0.0, duration_s=duration_s)
+        return RunWindow(duration_s=duration_s)
 
     @classmethod
-    def idle_command(cls) -> tuple[str, float]:
-        return "torque", 0.0
+    def idle_mode(cls) -> CommandMode:
+        return CommandMode.TORQUE
 
     @classmethod
     def neutralize(cls, rt, plan: FloatPlan, report: FloatReport) -> None:
         # 先按规则发速度 0 覆盖残留, 再用 0x93 力矩 0 作为最后一条指令:
         # 0x91 使能瞬间即进入无力矩状态.
-        rt.send_command("speed", 0.0, ENABLE_HOLD_MS)
-        neutral = rt.send_command("torque", 0.0, ENABLE_HOLD_MS)
+        rt.send_speed(0.0, ENABLE_HOLD_MS)
+        neutral = rt.send_torque(0.0, ENABLE_HOLD_MS)
         report.res_neutral = neutral.res_code
-        rt.emit(Neutralize(res=report.res_neutral, mode="torque"))
+        rt.emit(Neutralize(res=report.res_neutral, mode=CommandMode.TORQUE))
 
     @classmethod
     def execute(cls, rt, plan: FloatPlan, report: FloatReport, window: RunWindow, t0: float) -> None:
@@ -394,24 +399,23 @@ class FloatMode(MotionMode):
 
         def step(ctx, send):
             nonlocal last_feedback
-            dt = min(FLOAT_DT_MAX_S, max(0.0, ctx.dt))
-            measured = rt.measured_rpm(last_feedback)
+            dt_s = min(FLOAT_DT_MAX_S, max(0.0, ctx.dt_s))
+            measured_rpm = rt.measured_rpm(last_feedback)
             prev_state = controller.state
             # controller 内部做 3 点中值滤波, 状态判断用滤波值, 记录保留原始转速.
-            command_mode, target = controller.step(measured, dt, plan.decay_rpm_s, limit)
+            torque_nm = controller.step(measured_rpm, dt_s, plan.decay_rpm_s, limit)
             if controller.state != prev_state:
-                rt.emit(FloatStateChanged(state=controller.state, rpm=measured))
-            feedback = send(command_mode, target)
+                rt.emit(FloatStateChanged(state=controller.state, rpm=measured_rpm))
+            feedback = send.torque(torque_nm)
             last_feedback = feedback
             sample = Sample(
                 rt.clock.now() - t0,
-                measured,
+                measured_rpm,
                 feedback.pos_rad,
                 float(feedback.temp_c),
                 rt.indicator(IND_IQ),
-                command=target,
-                command_mode=command_mode,
             )
+            sample.record_torque_command(torque_nm)
             return TickResult(sample)
 
         deadline = None if window.duration_s is None else t0 + window.duration_s
@@ -421,10 +425,7 @@ class FloatMode(MotionMode):
 
     @classmethod
     def stop(cls, rt, plan: FloatPlan, report: FloatReport, t0: float) -> None:
-        rpm = rt.current_rpm()
-        if rpm is None:
-            rpm = report.rpm_before_stop
-        start_rpm = rpm if rpm is not None else 0.0
+        start_rpm = rt.stop_start_rpm(report)
         rt.speed_stop(
             report,
             t0,
@@ -434,7 +435,3 @@ class FloatMode(MotionMode):
             clamp_rpm=report.max_rpm,
             first_duration_ms=0,
         )
-
-    @classmethod
-    def on_interrupt(cls, rt, report: FloatReport) -> None:
-        rt.emit(Interrupt())

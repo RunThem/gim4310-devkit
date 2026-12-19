@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from devkit import frames
 from devkit.client import GimClient
-from devkit.errors import ConfigError, ResponseError
+from devkit.errors import ConfigError, ProtocolError, ResponseError
 from devkit.motion import (
     DEFAULT_FLOAT_DECAY_RPM_S,
     DEFAULT_HOLD_LIMIT_IQ_A,
@@ -24,6 +24,7 @@ from devkit.motion import (
     FLOAT_RELEASE_ERROR_RPM,
     FLOAT_START_RPM,
     MIN_MOVE_S,
+    CommandMode,
     CommandSent,
     Decel,
     Enable,
@@ -36,6 +37,7 @@ from devkit.motion import (
     HoldModeStarted,
     MotionRunner,
     MoveMode,
+    MoveReport,
     Neutralize,
     PlanStarted,
     SampleTaken,
@@ -128,7 +130,51 @@ class EnableSequenceTest(unittest.TestCase):
 
         sent = [bytes(f.data) for f in rig.transport.sent]
         start_index = [f[0] for f in sent].index(frames.CMD_START)
-        self.assertEqual(sent[start_index - 1][1:5], struct.pack("<f", 0.0))
+        control_before_start = [
+            frame
+            for frame in sent[:start_index]
+            if frame[0] in (frames.CMD_SPEED, frames.CMD_TORQUE)
+        ]
+        self.assertEqual(control_before_start[-1][1:5], struct.pack("<f", 0.0))
+        first_config = [
+            i for i, frame in enumerate(sent) if frame[0] == frames.CMD_READ_CONFIG
+        ]
+        first_control = [
+            i
+            for i, frame in enumerate(sent)
+            if frame[0] in (frames.CMD_SPEED, frames.CMD_TORQUE)
+        ]
+        self.assertLess(first_control[0], first_config[0])
+        rig.client.close()
+
+    def test_nonzero_fault_refuses_to_move(self) -> None:
+        rig = make_runner()
+        rig.drive.fault_no = 0x04
+        with self.assertRaises(ResponseError) as ctx:
+            rig.runner.run(SpinMode.plan(20, 0.2))
+        self.assertEqual(ctx.exception.code, 0x04)
+        self.assertEqual(
+            [bytes(frame.data)[0] for frame in rig.transport.sent],
+            [frames.CMD_FAULT],
+        )
+        self.assertFalse(rig.drive.enabled)
+        rig.client.close()
+
+    def test_fault_read_failure_refuses_to_move(self) -> None:
+        class _NoFaultReplyDrive(MockGimDrive):
+            def handle(self, frame: bytes) -> bytes | None:
+                if bytes(frame)[0] == frames.CMD_FAULT:
+                    return None
+                return super().handle(frame)
+
+        rig = make_runner(_NoFaultReplyDrive())
+        with self.assertRaises(ProtocolError):
+            rig.runner.run(SpinMode.plan(20, 0.2))
+        self.assertEqual(
+            [bytes(frame.data)[0] for frame in rig.transport.sent],
+            [frames.CMD_FAULT],
+        )
+        self.assertFalse(rig.drive.enabled)
         rig.client.close()
 
     def test_neutralize_rejected_never_enables(self) -> None:
@@ -198,7 +244,11 @@ class TypedEventTest(unittest.TestCase):
         self.assertEqual(sent_commands[0], frames.CMD_FAULT)
         self.assertIsInstance(events[0], PlanStarted)
         self.assertTrue(
-            any(isinstance(event, Neutralize) and event.mode == "speed" for event in events)
+            any(
+                isinstance(event, Neutralize)
+                and event.mode is CommandMode.SPEED
+                for event in events
+            )
         )
         self.assertTrue(any(isinstance(event, Enable) and event.res == 0 for event in events))
         commands = [event for event in events if isinstance(event, CommandSent)]
@@ -213,6 +263,26 @@ class TypedEventTest(unittest.TestCase):
         stopped = [event for event in events if isinstance(event, Stopped)]
         self.assertTrue(stopped)
         self.assertEqual(stopped[-1].stop_res, (0,))
+
+    def test_legacy_two_arg_event_callback_still_works(self):
+        rig = make_runner()
+        legacy_events = []
+        rig.runner.on_event = lambda kind, payload: legacy_events.append(
+            (kind, payload)
+        )
+        report = rig.runner.run(SpinMode.plan(20, 0.2))
+        self.assertTrue(report.ok, report.error)
+        kinds = [kind for kind, _ in legacy_events]
+        self.assertIn("neutralize", kinds)
+        self.assertIn("enable", kinds)
+        self.assertIn("command", kinds)
+        self.assertIn("sample", kinds)
+        self.assertIn("stop", kinds)
+        neutralize = next(payload for kind, payload in legacy_events if kind == "neutralize")
+        self.assertEqual(neutralize["res"], 0)
+        self.assertEqual(neutralize["mode"], "speed")
+        stopped = next(payload for kind, payload in legacy_events if kind == "stop")
+        self.assertEqual(stopped["stop_res"], [0])
 
     def test_hold_and_float_emit_mode_events(self):
         hold_events = []
@@ -236,7 +306,8 @@ class TypedEventTest(unittest.TestCase):
         self.assertTrue(any(isinstance(event, FloatModeStarted) for event in float_events))
         self.assertTrue(
             any(
-                isinstance(event, Neutralize) and event.mode == "torque"
+                isinstance(event, Neutralize)
+                and event.mode is CommandMode.TORQUE
                 for event in float_events
             )
         )
@@ -245,8 +316,8 @@ class TypedEventTest(unittest.TestCase):
 class RampTest(unittest.TestCase):
     """速度/力矩模式的缓启动/缓停止: 自由放置的电机不能在起停时被阶跃."""
 
-    def _commands(self, report) -> list[float]:
-        return [s.command for s in report.samples if s.command is not None]
+    def _rpm_commands(self, report) -> list[float]:
+        return [s.command_rpm for s in report.samples if s.command_rpm is not None]
 
     def test_ramp_in_shape_and_decel_formula(self) -> None:
         self.assertEqual(smoothstep(0.0), 0.0)
@@ -258,18 +329,22 @@ class RampTest(unittest.TestCase):
         self.assertAlmostEqual(ramp_in_setpoint(-60, 0.1, 1.0, 0.2)[0], -30.0, places=6)
         # 运行时长不足斜坡时, 缓启动按时长截断
         self.assertAlmostEqual(ramp_in_setpoint(60, 0.1, 0.2, 5)[0], 30.0, places=6)
-        self.assertEqual(ramp_in_setpoint(60, 0.5, 1.0, 0), (60, "cruise"))
+        with self.assertRaises(ConfigError):
+            ramp_in_setpoint(60, 0.5, 1.0, 0)
         # 缓启动: 速度模式按目标转速缩放, 下限 ramp_s
         self.assertAlmostEqual(ramp_seconds(120, 0.5, 120), 1.0, places=6)
         self.assertAlmostEqual(ramp_seconds(240, 0.5, 120), 2.0, places=6)
         self.assertAlmostEqual(ramp_seconds(30, 0.5, 120), 0.5, places=6)
         self.assertAlmostEqual(ramp_seconds(120, 0.5, 0), 0.5, places=6)
-        self.assertEqual(ramp_seconds(120, 0, 120), 0.0)
+        with self.assertRaises(ConfigError):
+            ramp_seconds(120, 0, 120)
         # 缓停: 转速越高越久, 下限 ramp_s
         self.assertEqual(decel_seconds(30, 0.5, 120), 0.5)
         self.assertAlmostEqual(decel_seconds(300, 0.5, 120), 2.5, places=6)
         self.assertAlmostEqual(decel_seconds(-300, 0.5, 120), 2.5, places=6)
         self.assertEqual(decel_seconds(300, 0.5, 0), 0.5)
+        with self.assertRaises(ConfigError):
+            decel_seconds(30, 0, 120)
 
     def _last_control_before_stop(self, transport) -> bytes:
         sent = [bytes(f.data) for f in transport.sent]
@@ -289,7 +364,7 @@ class RampTest(unittest.TestCase):
         self.assertAlmostEqual(report.decel_s or 0.0, 0.5, places=6)  # 60 RPM / 120
         self.assertGreater(report.total_s, 1.4)  # 运行 1 s + 缓停 0.5 s
 
-        cmds = self._commands(report)
+        cmds = self._rpm_commands(report)
         self.assertGreater(len(cmds), 10)
         self.assertLess(abs(cmds[0]), 0.5)            # 第一拍从 0 起步
         self.assertAlmostEqual(max(cmds), 60.0, delta=0.1)
@@ -315,7 +390,7 @@ class RampTest(unittest.TestCase):
         self.assertEqual(report.accel_rpm_s, 120)
         self.assertAlmostEqual(report.ramp_target_s or 0.0, 1.0, places=6)  # 120 RPM / 120 RPM/s
         self.assertAlmostEqual(report.ramp_applied_s or 0.0, 1.0, places=6)
-        reach = next(s.t for s in report.samples if (s.command or 0.0) >= 119.5)
+        reach = next(s.t for s in report.samples if (s.command_rpm or 0.0) >= 119.5)
         self.assertGreaterEqual(reach, 0.85)
         self.assertLessEqual(reach, 1.15)
         rig.client.close()
@@ -324,15 +399,16 @@ class RampTest(unittest.TestCase):
         rig = make_runner()
         report = rig.runner.run(TorqueMode.plan(0.3, 0.2, ramp_s=0.05))
         self.assertTrue(report.ok, report.error)
+        self.assertEqual(report.target_nm, 0.3)
 
         torque_cmds = [
-            s.command for s in report.samples
-            if s.command is not None and s.command_mode == "torque"
+            s.command_nm for s in report.samples
+            if s.command_nm is not None and s.command_mode is CommandMode.TORQUE
         ]
         self.assertAlmostEqual(max(torque_cmds), 0.3, delta=1e-4)
         self.assertGreater(report.decel_from_rpm or 0.0, 5.0)
         self.assertGreater(report.decel_s or 0.0, report.ramp_s or 0.0)
-        self.assertTrue(any(s.command_mode == "speed" for s in report.samples))
+        self.assertTrue(any(s.command_mode is CommandMode.SPEED for s in report.samples))
         self.assertLessEqual(abs(report.rpm_before_stop or 0.0), 1.0)
         self.assertEqual(struct.unpack("<f", self._last_control_before_stop(rig.transport)[1:5])[0], 0.0)
         self.assertFalse(rig.drive.enabled)
@@ -345,8 +421,8 @@ class RampTest(unittest.TestCase):
         self.assertLess(report.decel_from_rpm or 0.0, 5.0)
         self.assertAlmostEqual(report.decel_s or 0.0, 0.1, places=6)
         # 轴没转: 不切速度环, 只用 0x93 缓释放力矩
-        self.assertEqual(report.samples[-1].command_mode, "torque")
-        self.assertFalse(any(s.command_mode == "speed" for s in report.samples))
+        self.assertEqual(report.samples[-1].command_mode, CommandMode.TORQUE)
+        self.assertFalse(any(s.command_mode is CommandMode.SPEED for s in report.samples))
         rig.client.close()
 
     def test_higher_speed_takes_longer_to_stop(self) -> None:
@@ -371,15 +447,15 @@ class RampTest(unittest.TestCase):
         self.assertAlmostEqual(report.ramp_applied_s or 0.0, 0.2, places=6)
         rig.client.close()
 
-    def test_zero_ramp_keeps_step(self) -> None:
-        rig = make_runner()
-        report = rig.runner.run(SpinMode.plan(20, 0.3, ramp_s=0))
-        self.assertTrue(report.ok, report.error)
-        self.assertEqual(report.ramp_s, 0.0)
-        self.assertEqual(report.ramp_applied_s, 0.0)
-        self.assertAlmostEqual(self._commands(report)[0], 20.0, places=6)  # 首拍就是目标
-        self.assertAlmostEqual(report.decel_s or 0.0, 20 / 120, places=6)
-        rig.client.close()
+    def test_zero_ramp_is_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            SpinMode.plan(20, 0.3, ramp_s=0)
+        with self.assertRaises(ConfigError):
+            TorqueMode.plan(0.1, 0.3, ramp_s=0)
+        with self.assertRaises(ConfigError):
+            HoldMode.plan(seconds=0.3, ramp_s=0)
+        with self.assertRaises(ConfigError):
+            FloatMode.plan(seconds=0.3, ramp_s=0)
 
     def test_setpoint_duration_is_one_control_period(self) -> None:
         """每拍目标只写一个控制周期的 Duration, 不能写整段剩余时长.
@@ -399,12 +475,25 @@ class RampTest(unittest.TestCase):
             and struct.unpack("<f", f[1:5])[0] != 0.0
         ]
         self.assertTrue(durations)
-        self.assertLessEqual(max(durations), 10)
-        self.assertGreaterEqual(min(durations), 1)
+        self.assertEqual(set(durations), {10})
         rig.client.close()
 
-    def test_negative_ramp_is_rejected(self) -> None:
-        rig = make_runner()
+    def test_tail_tick_also_uses_full_control_period(self) -> None:
+        rig = make_runner(hz=20.0)  # 50 ms 周期
+        report = rig.runner.run(SpinMode.plan(20, 0.12, ramp_s=0.05))
+        self.assertTrue(report.ok, report.error)
+        sent = [bytes(f.data) for f in rig.transport.sent]
+        run_durations = [
+            f[5] | (f[6] << 8) | (f[7] << 16)
+            for f in sent
+            if f[0] == frames.CMD_SPEED
+            and struct.unpack("<f", f[1:5])[0] not in (0.0,)
+        ]
+        self.assertTrue(run_durations)
+        self.assertEqual(set(run_durations), {50})
+        rig.client.close()
+
+    def test_invalid_ramp_is_rejected(self) -> None:
         with self.assertRaises(ConfigError):
             SpinMode.plan(20, 1.0, ramp_s=-0.1)
         with self.assertRaises(ConfigError):
@@ -423,7 +512,7 @@ class RampTest(unittest.TestCase):
             if (
                 isinstance(event, SampleTaken)
                 and not fired
-                and (event.sample.command or 0.0) > 5.0
+                and (event.sample.command_rpm or 0.0) > 5.0
             ):
                 fired = True
                 raise KeyboardInterrupt
@@ -495,9 +584,11 @@ class MoveTest(unittest.TestCase):
         rig = make_runner()
         start = rig.drive.angle_rad
         report = rig.runner.run(MoveMode.plan(start + 0.2, seconds=0.5))
+        self.assertIsInstance(report, MoveReport)
         self.assertTrue(report.ok, report.error)
         self.assertAlmostEqual(rig.drive.angle_rad, start + 0.2, places=3)
         self.assertAlmostEqual(report.travel_rad, 0.2, places=3)
+        self.assertAlmostEqual(report.target_rad or 0.0, start + 0.2, places=5)
 
     def test_jog_is_relative(self) -> None:
         rig = make_runner()
@@ -587,6 +678,8 @@ class HoldTest(unittest.TestCase):
             HoldMode.plan(max_rpm=0)
         with self.assertRaises(ConfigError):
             HoldMode.plan(ramp_s=-0.1)
+        with self.assertRaises(ConfigError):
+            HoldMode.plan(ramp_s=0)
 
     def test_hold_brakes_and_keeps_stopped_below_limit(self) -> None:
         rig = make_runner()
@@ -615,10 +708,13 @@ class HoldTest(unittest.TestCase):
         self.assertFalse(rig.drive.enabled)
         self.assertEqual(report.stop_res, [0])
 
-        samples = [s for s in report.samples if s.rpm is not None and s.command is not None]
-        self.assertTrue(all(s.command_mode == "speed" for s in samples))
+        samples = [
+            s for s in report.samples
+            if s.rpm is not None and s.command_rpm is not None
+        ]
+        self.assertTrue(all(s.command_mode is CommandMode.SPEED for s in samples))
         # 未超限: 始终给 0 目标, 轴被速度环刹停
-        self.assertTrue(all(s.command == 0.0 for s in samples))
+        self.assertTrue(all(s.command_rpm == 0.0 for s in samples))
         peak = max(s.rpm for s in samples)
         self.assertGreater(peak, 40.0)
         self.assertLess(samples[-1].rpm, 1.0)
@@ -646,11 +742,11 @@ class HoldTest(unittest.TestCase):
         hold_samples = [
             s for s in report.samples
             if s.t < report.duration_s - 1e-6
-            and s.rpm is not None and s.command is not None
+            and s.rpm is not None and s.command_rpm is not None
         ]
         self.assertTrue(hold_samples)
-        self.assertTrue(all(abs(s.command - s.rpm) < 1e-6 for s in hold_samples))
-        self.assertGreater(max(s.command for s in hold_samples), 40.0)
+        self.assertTrue(all(abs(s.command_rpm - s.rpm) < 1e-6 for s in hold_samples))
+        self.assertGreater(max(s.command_rpm for s in hold_samples), 40.0)
         self.assertGreater(hold_samples[-1].rpm, 40.0)
         rig.client.close()
 
@@ -702,6 +798,28 @@ class HoldTest(unittest.TestCase):
         self.assertLessEqual(max(abs(v) for v in speed_cmds), 10.0 + 1e-6)
         rig.client.close()
 
+    def test_hold_derives_limit_without_torque_constant(self) -> None:
+        class _MissingKtDrive(_HighIqDrive):
+            def handle(self, frame: bytes) -> bytes | None:
+                data = bytes(frame)
+                if (
+                    data[0] == frames.CMD_READ_CONFIG
+                    and data[1] == 0x01
+                    and data[2] == 0x03
+                ):
+                    return bytes([0x84, 0x01, 0x03, 0x05, 0, 0, 0, 0])
+                return super().handle(data)
+
+        rig = make_runner(_MissingKtDrive())
+        rig.drive.configs[(0x00, 0x02)] = 100
+        rig.drive.configs[(0x00, 0x11)] = 10  # 输出上限 = 10 RPM
+        report = rig.runner.run(
+            HoldMode.plan(seconds=0.12, ramp_s=0.05, decel_rpm_s=480)
+        )
+        self.assertTrue(report.ok, report.error)
+        self.assertAlmostEqual(report.max_rpm or 0.0, 10.0, places=6)
+        rig.client.close()
+
     def test_hold_keyboard_interrupt_exits_cleanly(self) -> None:
         rig = make_runner()
         fired = False
@@ -751,31 +869,31 @@ class FloatTest(unittest.TestCase):
             FloatMode.plan(max_rpm=0)
         with self.assertRaises(ConfigError):
             FloatMode.plan(ramp_s=-0.1)
+        with self.assertRaises(ConfigError):
+            FloatMode.plan(ramp_s=0)
 
     def test_float_controller_filters_single_glitch(self) -> None:
         ctrl = FloatController()
         for _ in range(3):
-            self.assertEqual(ctrl.step(0.0, 0.01, 20.0), ("torque", 0.0))
+            self.assertEqual(ctrl.step(0.0, 0.01, 20.0), 0.0)
         # 静止时 0xB4/0x14 的单点尖峰 (实测约 +-1.4 RPM) 不应触发拨动状态
         for rpm in (1.4, 0.0, 0.0, -1.4, 0.0, 0.0):
-            self.assertEqual(ctrl.step(rpm, 0.01, 20.0), ("torque", 0.0))
+            self.assertEqual(ctrl.step(rpm, 0.01, 20.0), 0.0)
             self.assertEqual(ctrl.state, "idle")
 
     def test_float_controller_state_machine(self) -> None:
         ctrl = FloatController()
-        mode, cmd = self._drive_to_decay(ctrl)
-        self.assertEqual(mode, "torque")
+        cmd_nm = self._drive_to_decay(ctrl)
         self.assertEqual(ctrl.state, "decay")
         # 进入缓降后一拍: ref=27.6, 滤波=30 => 0.068 + 0.005*(27.6-30) = 0.056
-        self.assertAlmostEqual(cmd, 0.056, places=6)
+        self.assertAlmostEqual(cmd_nm, 0.056, places=6)
 
         # 正常跟随参考: 力矩稳定在正的小值, 全程仍是 0x93 力矩模式
         for _ in range(20):
-            mode, cmd = ctrl.step(ctrl.ref_rpm, 0.01, 20.0)
-            self.assertEqual(mode, "torque")
+            cmd_nm = ctrl.step(ctrl.ref_rpm, 0.01, 20.0)
         self.assertEqual(ctrl.state, "decay")
-        self.assertGreater(cmd, 0.03)
-        self.assertLess(cmd, 0.09)
+        self.assertGreater(cmd_nm, 0.03)
+        self.assertLess(cmd_nm, 0.09)
 
         # 手重新介入: 建立期后速度偏离参考超过阈值连续 2 拍 => free
         for _ in range(FLOAT_DECAY_GRACE_SAMPLES):
@@ -789,45 +907,41 @@ class FloatTest(unittest.TestCase):
         # 手还在拖着减速时保持 free, 力矩斜率释放到 0
         cur = ctrl.filtered_rpm
         for delta in (2.0, 4.0, 6.0, 8.0):
-            mode, cmd = ctrl.step(cur - delta, 0.01, 20.0)
-            self.assertEqual(mode, "torque")
+            ctrl.step(cur - delta, 0.01, 20.0)
             self.assertEqual(ctrl.state, "free")
-        self.assertAlmostEqual(ctrl.torque_cmd, 0.0, places=6)
+        self.assertAlmostEqual(ctrl.torque_cmd_nm, 0.0, places=6)
 
         # 速度稳定几拍后重新进入 driven (仍无力矩), 松手后再进入缓降
         stable = cur - 8.0
         for _ in range(5):
             ctrl.step(stable, 0.01, 20.0)
         self.assertEqual(ctrl.state, "driven")
-        self.assertAlmostEqual(ctrl.torque_cmd, 0.0, places=6)
+        self.assertAlmostEqual(ctrl.torque_cmd_nm, 0.0, places=6)
         for rpm in (stable - 4.0, stable - 8.0, stable - 12.0, stable - 16.0):
             ctrl.step(rpm, 0.01, 20.0)
         self.assertEqual(ctrl.state, "decay")
 
     def test_float_controller_negative_direction(self) -> None:
         ctrl = FloatController()
-        mode, cmd = self._drive_to_decay(ctrl, sign=-1.0)
-        self.assertEqual(mode, "torque")
+        cmd_nm = self._drive_to_decay(ctrl, sign=-1.0)
         self.assertEqual(ctrl.state, "decay")
-        self.assertAlmostEqual(cmd, -0.056, places=6)
+        self.assertAlmostEqual(cmd_nm, -0.056, places=6)
         # 方向为负时缓降力矩也为负
-        mode, cmd = ctrl.step(ctrl.ref_rpm, 0.01, 20.0)
-        self.assertEqual(mode, "torque")
-        self.assertLess(cmd, 0.0)
+        cmd_nm = ctrl.step(ctrl.ref_rpm, 0.01, 20.0)
+        self.assertLess(cmd_nm, 0.0)
 
     def test_float_controller_torque_slew_and_limit(self) -> None:
         ctrl = FloatController()
         self._drive_to_decay(ctrl)
         self.assertEqual(ctrl.state, "decay")
         # 给一个很大的负速度误差, 目标力矩会被钳到上限, 但每拍变化不超过斜率
-        prev = ctrl.torque_cmd
+        prev_nm = ctrl.torque_cmd_nm
         for _ in range(6):
-            mode, cmd = ctrl.step(5.0, 0.01, 20.0)
-            self.assertEqual(mode, "torque")
-            self.assertLessEqual(abs(cmd - prev), 0.04 + 1e-9)
-            self.assertLessEqual(abs(cmd), 0.15 + 1e-9)
-            prev = cmd
-        self.assertAlmostEqual(prev, 0.15, places=6)
+            cmd_nm = ctrl.step(5.0, 0.01, 20.0)
+            self.assertLessEqual(abs(cmd_nm - prev_nm), 0.04 + 1e-9)
+            self.assertLessEqual(abs(cmd_nm), 0.15 + 1e-9)
+            prev_nm = cmd_nm
+        self.assertAlmostEqual(prev_nm, 0.15, places=6)
 
     def test_float_controller_decay_grace(self) -> None:
         ctrl = FloatController()
@@ -835,8 +949,7 @@ class FloatTest(unittest.TestCase):
         self.assertEqual(ctrl.state, "decay")
         # 刚进入缓降的建立期内, 速度偏差不应把状态踢出
         for _ in range(FLOAT_DECAY_GRACE_SAMPLES - 1):
-            mode, _ = ctrl.step(ctrl.ref_rpm - 6.0, 0.01, 20.0)
-            self.assertEqual(mode, "torque")
+            ctrl.step(ctrl.ref_rpm - 6.0, 0.01, 20.0)
             self.assertEqual(ctrl.state, "decay")
         # 建立期过后同样的偏差连续 2 拍会判定手介入
         for _ in range(4):
@@ -887,11 +1000,11 @@ class FloatTest(unittest.TestCase):
         ])
         run_samples = [
             s for s in report.samples
-            if s.t < report.duration_s - 1e-6 and s.command is not None
+            if s.t < report.duration_s - 1e-6 and s.command_nm is not None
         ]
         self.assertTrue(run_samples)
-        self.assertTrue(all(s.command_mode == "torque" for s in run_samples))
-        self.assertTrue(any((s.command or 0.0) != 0.0 for s in run_samples))
+        self.assertTrue(all(s.command_mode is CommandMode.TORQUE for s in run_samples))
+        self.assertTrue(any((s.command_nm or 0.0) != 0.0 for s in run_samples))
         rig.client.close()
 
     def test_float_keyboard_interrupt_exits_cleanly(self) -> None:

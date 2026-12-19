@@ -23,13 +23,14 @@ from .base import (
 from .common import (
     DEFAULT_DECEL_RPM_S,
     DEFAULT_RAMP_S,
+    add_duration_and_stop_args,
     check_optional_max_rpm,
     check_rate,
     check_ramp,
     finite,
     optional_duration_ms,
 )
-from .events import HoldModeStarted, Interrupt
+from .events import HoldModeStarted
 
 #: 静止保持模式: 控制频率(Hz)与可选的软件外力上限判定电流(A);
 #: 0 表示不设软件上限, 始终目标速度 0, 保持力上限由电驱 0x01 电流上限决定
@@ -107,6 +108,7 @@ class HoldReport(DecelReport):
 class HoldMode(MotionMode):
     kind = "hold"
     report_type = HoldReport
+    interrupt_is_normal_exit = True
 
     @classmethod
     def plan(
@@ -159,16 +161,11 @@ class HoldMode(MotionMode):
             default=DEFAULT_HOLD_LIMIT_IQ_A,
             help=f"可选的软件力极限判定电流 A; |Iq| 达到该值时才允许轴被拨动(默认 {DEFAULT_HOLD_LIMIT_IQ_A:g} = 不设软件上限, 由电驱 0x01 上限决定)",
         )
-        p.add_argument("--sec", dest="seconds", type=float, default=None,
-                       help="最长运行秒数; 不给则直到 Ctrl-C")
-        p.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                       help=f"退出时缓停时长下限(默认 {DEFAULT_RAMP_S:g})")
-        p.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
-                       help=f"退出时缓停减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g})")
-        p.add_argument("--max-rpm", dest="max_rpm", type=float, default=None,
-                       help="速度指令上限 RPM; 不给则按 0x02/0x11 推算")
-        p.add_argument("--hz", type=float, default=DEFAULT_HOLD_HZ,
-                       help=f"控制/监视频率(默认 {DEFAULT_HOLD_HZ:g})")
+        add_duration_and_stop_args(
+            p,
+            hz_default=DEFAULT_HOLD_HZ,
+            max_rpm_help="速度指令上限 RPM; 不给则按 0x02/0x11 推算",
+        )
         p.set_defaults(motion_mode=cls)
 
     @classmethod
@@ -182,9 +179,9 @@ class HoldMode(MotionMode):
         )
 
     @classmethod
-    def resolve(cls, plan: HoldPlan, first: Sample) -> RunWindow:
+    def resolve(cls, plan: HoldPlan, first: Sample, report: HoldReport) -> RunWindow:
         duration_s = None if plan.duration_ms is None else plan.duration_ms / 1000.0
-        return RunWindow(target=0.0, duration_s=duration_s)
+        return RunWindow(duration_s=duration_s)
 
     @classmethod
     def execute(cls, rt, plan: HoldPlan, report: HoldReport, window: RunWindow, t0: float) -> None:
@@ -205,13 +202,13 @@ class HoldMode(MotionMode):
             nonlocal last_feedback
             measured = rt.measured_rpm(last_feedback)
             iq_a = rt.indicator(IND_IQ)
-            target = hold_target(
+            target_rpm = hold_target(
                 measured,
                 limit_iq_a=plan.limit_iq_a,
                 iq_a=iq_a,
                 max_rpm=limit,
             )
-            feedback = send("speed", target)
+            feedback = send.speed(target_rpm)
             last_feedback = feedback
             sample = Sample(
                 rt.clock.now() - t0,
@@ -219,9 +216,8 @@ class HoldMode(MotionMode):
                 rt.indicator(IND_OUTPUT_ANGLE),
                 float(feedback.temp_c),
                 iq_a,
-                command=target,
-                command_mode="speed",
             )
+            sample.record_speed_command(target_rpm)
             return TickResult(sample)
 
         deadline = None if window.duration_s is None else t0 + window.duration_s
@@ -231,10 +227,9 @@ class HoldMode(MotionMode):
 
     @classmethod
     def stop(cls, rt, plan: HoldPlan, report: HoldReport, t0: float) -> None:
-        rpm = rt.current_rpm()
-        if rpm is None:
-            rpm = report.rpm_before_stop
-        start_rpm = rpm if rpm is not None else (report.last_command or 0.0)
+        start_rpm = rt.stop_start_rpm(
+            report, default_rpm=report.last_command_rpm or 0.0
+        )
         # 静止保持时转速可能被手拨到输出上限以上; 超限的速度帧会被电驱拒绝并置异常,
         # 所以退出缓停的首拍目标也钳到上限.
         rt.speed_stop(
@@ -245,7 +240,3 @@ class HoldMode(MotionMode):
             decel_rpm_s=plan.decel_rpm_s,
             clamp_rpm=report.max_rpm,
         )
-
-    @classmethod
-    def on_interrupt(cls, rt, report: HoldReport) -> None:
-        rt.emit(Interrupt())

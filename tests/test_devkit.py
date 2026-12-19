@@ -31,6 +31,7 @@ from devkit.models import (
     describe_fault,
 )
 from devkit.motion import (
+    CommandMode,
     CommandSent,
     Decel,
     Enable,
@@ -119,8 +120,7 @@ class FrameLayoutTest(unittest.TestCase):
         decoded = frames.decode_reply(
             frames.CMD_READ_CONFIG,
             config_reply,
-            conf_type=CONFIG_INT,
-            conf_id=0x11,
+            frames.ReplyContext(conf_type=CONFIG_INT, conf_id=0x11),
         )
         self.assertEqual(decoded.res_code, 0)
         self.assertEqual(decoded.value, 9)
@@ -129,19 +129,21 @@ class FrameLayoutTest(unittest.TestCase):
             frames.decode_reply(
                 frames.CMD_READ_CONFIG,
                 wrong_header,
-                conf_type=CONFIG_INT,
-                conf_id=0x11,
+                frames.ReplyContext(conf_type=CONFIG_INT, conf_id=0x11),
             )
         with self.assertRaises(ProtocolError):
             frames.decode_reply(
                 frames.CMD_READ_CONFIG,
                 config_reply,
-                conf_type=CONFIG_INT,
-                conf_id=0x12,
+                frames.ReplyContext(conf_type=CONFIG_INT, conf_id=0x12),
             )
         param_reply = bytes([0xA2, 0x04, 0x00, 0x00]) + struct.pack("<I", 200)
         with self.assertRaises(ProtocolError):
-            frames.decode_reply(frames.CMD_READ_PARAM, param_reply, para_id=0x05)
+            frames.decode_reply(
+                frames.CMD_READ_PARAM,
+                param_reply,
+                frames.ReplyContext(para_id=0x05),
+            )
 
     def test_indicator_reply_echo_is_checked(self):
         reply = bytes([0xB4, 0x01, 0x00, 0x00]) + struct.pack("<f", 33.0)
@@ -218,16 +220,25 @@ class MachineParamsTest(unittest.TestCase):
         self.assertAlmostEqual(machine.output_limit_rpm or 0.0, 460.0, places=6)
         self.assertAlmostEqual(machine.model.torque_full_scale_nm, 1012.5, places=6)
 
-    def test_missing_required_model_params_returns_none(self):
+    def test_missing_gear_ratio_returns_none(self):
         self.assertIsNone(MachineParams.from_config_values({}))
         self.assertIsNone(MachineParams.from_config_values({
             (CONFIG_INT, CONF_GEAR_RATIO): 0,
             (CONFIG_FLOAT, CONF_TORQUE_CONSTANT): 0.45,
         }))
-        self.assertIsNone(MachineParams.from_config_values({
+
+    def test_missing_torque_constant_keeps_output_limit(self):
+        machine = MachineParams.from_config_values({
             (CONFIG_INT, CONF_GEAR_RATIO): 9,
+            (CONFIG_INT, CONF_MAX_MOTOR_RPM): 300,
             (CONFIG_FLOAT, CONF_TORQUE_CONSTANT): float("nan"),
-        }))
+        })
+        self.assertIsNotNone(machine)
+        assert machine is not None
+        self.assertIsNone(machine.model)
+        self.assertIsNone(machine.torque_limit_nm)
+        self.assertAlmostEqual(machine.output_limit_rpm or 0.0, 300.0 / 9.0, places=6)
+        self.assertFalse(machine.complete)
 
     def test_missing_optional_limits_are_none(self):
         machine = MachineParams.from_config_values({
@@ -346,13 +357,16 @@ class ClientTest(unittest.TestCase):
 
     def test_machine_params_can_be_attached_without_rereading(self):
         machine = MachineParams(
-            ModelParams(10.0, 0.45), rated_current_a=12.0, max_motor_rpm=4600.0
+            gear_ratio=10.0,
+            torque_constant_nm_per_a=0.45,
+            rated_current_a=12.0,
+            max_motor_rpm=4600.0,
         )
         sent_before = len(self.transport.sent)
         self.client.attach_machine_params(machine)
         self.assertIs(self.client.machine_params(), machine)
         self.assertEqual(len(self.transport.sent), sent_before)
-        self.assertIs(self.client.effective_model, machine.model)
+        self.assertEqual(self.client.effective_model, machine.model)
 
     def test_snapshot_attaches_machine_params_from_readings(self):
         self.client.snapshot()
@@ -361,6 +375,58 @@ class ClientTest(unittest.TestCase):
         sent_before = len(self.transport.sent)
         self.assertIs(self.client.machine_params(), machine)
         self.assertEqual(len(self.transport.sent), sent_before)
+
+    def test_snapshot_failed_reads_do_not_lock_machine_cache(self):
+        class _MissingGearDrive(MockGimDrive):
+            fail_gear = True
+
+            def handle(self, frame: bytes) -> bytes | None:
+                data = bytes(frame)
+                if (
+                    self.fail_gear
+                    and data[0] == frames.CMD_READ_CONFIG
+                    and data[1] == 0x00
+                    and data[2] == 0x11
+                ):
+                    return bytes([0x84, 0x00, 0x11, 0x05, 0, 0, 0, 0])
+                return super().handle(data)
+
+        clock = VirtualClock()
+        drive = _MissingGearDrive(clock=clock)
+        client = GimClient(
+            FakeTransport(drive, clock),
+            drive.drive_id,
+            timeout_s=0.02,
+            retries=0,
+            clock=clock,
+        )
+        self.addCleanup(client.close)
+        client.snapshot()
+        self.assertIsNone(client.machine)
+        self.assertFalse(client._machine_loaded)
+        drive.fail_gear = False
+        machine = client.machine_params()
+        self.assertIsNotNone(machine)
+        assert machine is not None
+        self.assertAlmostEqual(machine.gear_ratio or 0.0, 9.0, places=6)
+
+    def test_snapshot_applies_injected_model_override(self):
+        model = ModelParams(10.0, 0.5)
+        client = GimClient(
+            self.transport,
+            self.drive.drive_id,
+            timeout_s=0.02,
+            retries=0,
+            clock=self.clock,
+            model=model,
+        )
+        self.addCleanup(client.close)
+        client.snapshot()
+        machine = client.machine
+        self.assertIsNotNone(machine)
+        assert machine is not None
+        self.assertEqual(machine.model, model)
+        self.assertAlmostEqual(machine.output_limit_rpm or 0.0, 30.0, places=6)
 
     def test_write_config_invalidates_machine_cache(self):
         first = self.client.machine_params()
@@ -371,10 +437,59 @@ class ClientTest(unittest.TestCase):
         assert second is not None
         self.assertAlmostEqual(second.model.gear_ratio, 10.0, places=6)
 
+    def test_control_sends_before_reading_machine_config(self):
+        feedback = self.client.speed(30, 300)
+        self.assertEqual(self.transport.sent[0].data[0], frames.CMD_SPEED)
+        self.assertIsNone(feedback.torque_nm)
+
+    def test_partial_machine_params_retry_after_missing_kt(self):
+        class _MissingKtDrive(MockGimDrive):
+            fail_kt = True
+
+            def handle(self, frame: bytes) -> bytes | None:
+                data = bytes(frame)
+                if (
+                    self.fail_kt
+                    and data[0] == frames.CMD_READ_CONFIG
+                    and data[1] == CONFIG_FLOAT
+                    and data[2] == CONF_TORQUE_CONSTANT
+                ):
+                    return bytes([0x84, CONFIG_FLOAT, CONF_TORQUE_CONSTANT, 0x05, 0, 0, 0, 0])
+                return super().handle(data)
+
+        clock = VirtualClock()
+        drive = _MissingKtDrive(clock=clock)
+        client = GimClient(
+            FakeTransport(drive, clock),
+            drive.drive_id,
+            timeout_s=0.02,
+            retries=0,
+            clock=clock,
+        )
+        self.addCleanup(client.close)
+        first = client.machine_params()
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertIsNone(first.model)
+        self.assertAlmostEqual(first.output_limit_rpm or 0.0, 300.0 / 9.0, places=6)
+        self.assertFalse(client._machine_loaded)
+        drive.fail_kt = False
+        second = client.machine_params()
+        self.assertIsNotNone(second)
+        assert second is not None
+        self.assertIsNotNone(second.model)
+        self.assertTrue(client._machine_loaded)
+
     def test_send_raw_rejects_unknown_command_without_sending(self):
         with self.assertRaises(ProtocolError):
             self.client.send_raw(bytes([0x99, 0, 0, 0, 0, 0, 0, 0]))
         self.assertEqual(self.transport.sent, [])
+
+    def test_send_raw_allows_defined_unsupported_command(self):
+        frame = bytes([frames.CMD_COMBINED, 0, 0, 0, 0, 0, 0, 0])
+        exchange = self.client.send_raw(frame)
+        self.assertEqual(exchange.reply[0], frames.CMD_COMBINED)
+        self.assertEqual(self.transport.sent[-1].data, frame)
 
 
 class FakeClockSharingTest(unittest.TestCase):
@@ -412,6 +527,7 @@ class ControlApiTest(unittest.TestCase):
 
     def test_speed_roundtrip_and_feedback(self):
         drive, clock, client = self._client()
+        self.assertIsNotNone(client.machine_params())
 
         pending = client.speed(30, 300)
         self.assertEqual(pending.res_code, 0)
@@ -598,6 +714,27 @@ class CliSmokeTest(unittest.TestCase):
         result, _, _, _ = self._run(["status"], drive=drive)
         self.assertFalse(result.ok)
 
+    def test_status_keeps_output_limit_without_torque_constant(self):
+        class _MissingKtDrive(MockGimDrive):
+            def handle(self, frame: bytes) -> bytes | None:
+                data = bytes(frame)
+                if (
+                    data[0] == frames.CMD_READ_CONFIG
+                    and data[1] == CONFIG_FLOAT
+                    and data[2] == CONF_TORQUE_CONSTANT
+                ):
+                    return bytes([0x84, CONFIG_FLOAT, CONF_TORQUE_CONSTANT, 0x05, 0, 0, 0, 0])
+                return super().handle(data)
+
+        result, _, _, _ = self._run(["status"], drive=_MissingKtDrive())
+        derived = {
+            reading.key: reading.value
+            for reading in result.readings
+            if reading.key.startswith("derived.")
+        }
+        self.assertAlmostEqual(derived["derived.output_limit_rpm"], 300.0 / 9.0, places=3)
+        self.assertNotIn("derived.torque_limit_nm", derived)
+
     def test_link_options_work_before_and_after_subcommand(self):
         options = [
             "--id", "7", "--bitrate", "1M", "--channel", "can0", "--interface", "socketcan",
@@ -671,7 +808,7 @@ class CliSmokeTest(unittest.TestCase):
         self.assertEqual(report.stop_res, [0])
         self.assertIsNotNone(report.feedback.torque_nm)
         self.assertEqual(report.res_zero, 0)
-        self.assertEqual(report.samples[-1].command, 0.0)
+        self.assertEqual(report.samples[-1].command_rpm, 0.0)
         self.assertFalse(drive.enabled)
 
     def test_spin_ramp_flag(self):
@@ -681,13 +818,8 @@ class CliSmokeTest(unittest.TestCase):
         report = result.report
         self.assertTrue(report.ok, report.error)
         self.assertAlmostEqual(report.ramp_target_s or 0.0, 20.0 / 120.0, places=6)
-        result, _, _, _ = self._run(
-            ["spin", "--rpm", "20", "--sec", "0.2", "--ramp", "0"]
-        )
-        report = result.report
-        self.assertTrue(report.ok, report.error)
-        self.assertEqual(report.ramp_s, 0.0)
-        self.assertEqual(report.ramp_applied_s, 0.0)
+        with self.assertRaises(ConfigError):
+            self._run(["spin", "--rpm", "20", "--sec", "0.2", "--ramp", "0"])
 
     def test_spin_accel_rate(self):
         result, _, _, _ = self._run(
@@ -706,6 +838,7 @@ class CliSmokeTest(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["kind"], "spin")
+        self.assertEqual(payload["target_rpm"], 30)
         self.assertEqual(payload["ramp_s"], 0.5)
         self.assertAlmostEqual(payload["ramp_target_s"], 0.5, places=6)
         self.assertAlmostEqual(payload["ramp_applied_s"], 0.3, places=6)
@@ -729,7 +862,7 @@ class CliSmokeTest(unittest.TestCase):
 
     def test_torque_below_friction_reports_hint(self):
         result, _, _, _ = self._run(
-            ["torque", "--nm", "0.001", "--sec", "0.2", "--ramp", "0"]
+            ["torque", "--nm", "0.001", "--sec", "0.2", "--ramp", "0.05"]
         )
         self.assertTrue(result.report.ok, result.report.error)
         self.assertIn("轴几乎没动", " ".join(result.report.hint_lines()))
@@ -927,14 +1060,14 @@ class RendererTest(unittest.TestCase):
         )
         events = [
             PlanStarted("速度模式: 目标 20 RPM"),
-            Neutralize(res=0, mode="speed"),
+            Neutralize(res=0, mode=CommandMode.SPEED),
             Enable(res=0),
             CommandSent(feedback=feedback, t0=0.0),
             SampleTaken(Sample(t=0.0, rpm=0.0, angle_rad=0.0, temp_c=36.0, iq_a=0.0)),
             HoldModeStarted(limit_iq_a=1.5, max_rpm=10.0, hz=50.0),
             FloatModeStarted(decay_rpm_s=5.0, max_rpm=20.0, hz=100.0),
             FloatStateChanged(state="decay", rpm=12.3),
-            Decel(mode="speed", seconds=0.5, from_rpm=20.0, rate_rpm_s=120.0),
+            Decel(mode=CommandMode.SPEED, seconds=0.5, from_rpm=20.0, rate_rpm_s=120.0),
             Settled(feedback=feedback),
             Stopped(stop_res=(0,), fault_after=0),
         ]

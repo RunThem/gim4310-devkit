@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from .base import (
     MotionMode,
     MotionPlan,
-    MotionReport,
     RampedReport,
     RunWindow,
     Sample,
@@ -22,7 +21,7 @@ from .common import (
     check_seconds,
     finite,
 )
-from .events import Decel
+from .events import CommandMode, Decel
 
 
 @dataclass(frozen=True)
@@ -38,6 +37,11 @@ class TorquePlan(MotionPlan):
 
 @dataclass
 class TorqueReport(RampedReport):
+    target_nm: float | None = None  # 目标输出轴力矩
+
+    def detail_fields(self) -> dict:
+        return {**super().detail_fields(), "target_nm": self.target_nm}
+
     def hint_lines(self) -> list[str]:
         rpm_seen = any(s.rpm is not None for s in self.samples)
         if self.executed and not self.error and rpm_seen and self.peak_rpm < 1.0:
@@ -89,7 +93,7 @@ class TorqueMode(MotionMode):
         p.add_argument("--sec", dest="seconds", type=float, default=0.2, help="运行秒数(默认 0.2)")
         p.add_argument(
             "--ramp", type=float, default=DEFAULT_RAMP_S,
-            help=f"缓启动秒数, 也是缓停止时长下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)",
+            help=f"缓启动秒数, 也是缓停止时长下限(默认 {DEFAULT_RAMP_S:g}; 必须大于 0)",
         )
         p.add_argument(
             "--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
@@ -108,8 +112,9 @@ class TorqueMode(MotionMode):
         )
 
     @classmethod
-    def resolve(cls, plan: TorquePlan, first: Sample) -> RunWindow:
-        return RunWindow(target=plan.torque_nm, duration_s=(plan.duration_ms or 0) / 1000.0)
+    def resolve(cls, plan: TorquePlan, first: Sample, report: TorqueReport) -> RunWindow:
+        report.target_nm = plan.torque_nm
+        return RunWindow(duration_s=(plan.duration_ms or 0) / 1000.0)
 
     @classmethod
     def execute(
@@ -126,10 +131,9 @@ class TorqueMode(MotionMode):
         report.ramp_s = plan.ramp_s
         report.ramp_target_s = plan.ramp_s
         report.ramp_applied_s = applied
-        rt.run_ramped(
+        rt.run_ramped_torque(
             report,
-            command_mode="torque",
-            target=plan.torque_nm,
+            target_nm=plan.torque_nm,
             duration_s=duration_s,
             applied_s=applied,
             t0=t0,
@@ -137,9 +141,7 @@ class TorqueMode(MotionMode):
 
     @classmethod
     def stop(cls, rt, plan: TorquePlan, report: TorqueReport, t0: float) -> None:
-        rpm = rt.current_rpm()
-        if rpm is None:
-            rpm = report.rpm_before_stop
+        rpm = rt.stop_rpm(report)
         if rpm is not None and abs(rpm) >= BRAKE_MIN_RPM:
             rt.decelerate_speed(
                 report,
@@ -151,16 +153,16 @@ class TorqueMode(MotionMode):
             rt.settle(report, t0)
             return
 
-        start_torque = report.last_command or 0.0
+        start_torque_nm = report.last_command_nm or 0.0
         report.decel_from_rpm = 0.0 if rpm is None else abs(rpm)
         report.decel_s = max(0.0, plan.ramp_s)
         rt.emit(
             Decel(
-                mode="torque",
+                mode=CommandMode.TORQUE,
                 seconds=report.decel_s,
                 from_rpm=report.decel_from_rpm,
                 rate_rpm_s=0.0,
-                from_torque_nm=start_torque,
+                from_torque_nm=start_torque_nm,
             )
         )
-        rt.release_torque(report, t0, start_torque, report.decel_s)
+        rt.release_torque(report, t0, start_torque_nm, report.decel_s)

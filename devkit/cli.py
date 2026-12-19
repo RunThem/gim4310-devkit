@@ -77,7 +77,10 @@ def _run(args, renderer):
     client = build_client(args)
     try:
         renderer.meta(describe_link(args))
-        result = args.operation(client, args, renderer.event_presenter())
+        if args.uses_presenter:
+            result = args.operation(client, args, renderer.event_presenter())
+        else:
+            result = args.operation(client, args)
         renderer.render(result)
         return result
     finally:
@@ -123,7 +126,6 @@ def build_parser() -> argparse.ArgumentParser:
             "  python devkit.py config set 0x02 3000          # 改配置项\n"
             "  python devkit.py spin --rpm 30 --sec 2         # 速度模式(120 RPM/s 爬坡, 按转速缓停)\n"
             "  python devkit.py spin --rpm 120 --sec 2 --accel-rpm-s 60      # 更慢的爬坡\n"
-            "  python devkit.py spin --rpm 30 --sec 2 --ramp 0       # 缓启动阶跃(缓停仍按斜率)\n"
             "  python devkit.py spin --rpm 300 --sec 2 --decel-rpm-s 60      # 更慢的缓停\n"
             "  python devkit.py jog --deg 15                  # 相对当前位置转 15 度\n"
             "  python devkit.py move --rad 1.5                # 到绝对位置 1.5 rad(多圈)\n"
@@ -151,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
             help=help_text,
             description=description or help_text,
         )
-        p.set_defaults(operation=operation)
+        p.set_defaults(operation=operation, uses_presenter=False)
         return p
 
     # 只读
@@ -196,7 +198,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 运动: 每个模式模块自己注册子命令与参数
     def add_motion(name: str, help_text: str, description: str | None = None) -> argparse.ArgumentParser:
-        return add(sub, name, operations.motion, help_text, description)
+        p = add(sub, name, operations.motion, help_text, description)
+        p.set_defaults(uses_presenter=True)
+        return p
 
     for mode in MOTION_MODES:
         mode.add_cli(add_motion)

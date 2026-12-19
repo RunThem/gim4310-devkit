@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from .errors import ConfigError, ProtocolError
@@ -48,6 +48,29 @@ CMD_CLEAR_FAULT = 0xB3
 CMD_INDICATOR = 0xB4
 CMD_CALIBRATE = 0xB5
 CMD_UPGRADE = 0xC1
+
+#: 协议里已定义的全部命令字(含手册标注暂不支持的 0x96).
+KNOWN_COMMANDS: frozenset[int] = frozenset({
+    CMD_RESET_CONFIG,
+    CMD_REFRESH_CONFIG,
+    CMD_WRITE_CONFIG,
+    CMD_READ_CONFIG,
+    CMD_START,
+    CMD_STOP,
+    CMD_TORQUE,
+    CMD_SPEED,
+    CMD_POSITION,
+    CMD_COMBINED,
+    CMD_ABORT,
+    CMD_WRITE_PARAM,
+    CMD_READ_PARAM,
+    CMD_VERSION,
+    CMD_FAULT,
+    CMD_CLEAR_FAULT,
+    CMD_INDICATOR,
+    CMD_CALIBRATE,
+    CMD_UPGRADE,
+})
 
 RESPONSE_CODES: dict[int, str] = {
     0x00: "成功",
@@ -434,27 +457,15 @@ def res_code(frame: bytes, cmd: int | None = None) -> int:
 def decode_reply(
     cmd: int,
     frame: bytes,
-    *,
-    conf_type: int | None = None,
-    conf_id: int | None = None,
-    para_id: int | None = None,
-    ind_id: int | None = None,
-    model: ModelParams | None = None,
+    ctx: ReplyContext | None = None,
 ) -> DecodedReply:
     """单一应答解码入口: 查契约, 校验首字节, 按契约解码载荷."""
     spec = reply_spec(cmd)
     data = check_frame(frame)
     _check_reply_header(spec, data)
     res = data[spec.res_index]
-    ctx = ReplyContext(
-        conf_type=conf_type,
-        conf_id=conf_id,
-        para_id=para_id,
-        ind_id=ind_id,
-        model=model,
-        res_code=res,
-    )
-    value = spec.decode(data, ctx)
+    context = ReplyContext() if ctx is None else replace(ctx, res_code=res)
+    value = spec.decode(data, context)
     return DecodedReply(spec.command, data[0], res, data, value)
 
 
@@ -470,7 +481,7 @@ def decode_fault_reply(frame: bytes) -> int:
 
 def decode_config_value(frame: bytes, conf_type: int) -> int | float:
     """按 0x84 契约解码配置项值."""
-    return decode_reply(CMD_READ_CONFIG, frame, conf_type=conf_type).value  # type: ignore[return-value]
+    return decode_reply(CMD_READ_CONFIG, frame, ReplyContext(conf_type=conf_type)).value  # type: ignore[return-value]
 
 
 def decode_param_value(frame: bytes) -> int:
@@ -480,7 +491,7 @@ def decode_param_value(frame: bytes) -> int:
 
 def decode_indicator_value(frame: bytes, ind_id: int | None = None) -> float:
     """按 0xB4 契约解码指标项值."""
-    return decode_reply(CMD_INDICATOR, frame, ind_id=ind_id).value  # type: ignore[return-value]
+    return decode_reply(CMD_INDICATOR, frame, ReplyContext(ind_id=ind_id)).value  # type: ignore[return-value]
 
 
 def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
@@ -488,4 +499,4 @@ def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
     data = check_frame(frame)
     if data[0] not in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):
         raise ProtocolError(f"0x{data[0]:02X} 不是控制帧应答, 无法按反馈解包")
-    return decode_reply(data[0], data, model=model).value  # type: ignore[return-value]
+    return decode_reply(data[0], data, ReplyContext(model=model)).value  # type: ignore[return-value]

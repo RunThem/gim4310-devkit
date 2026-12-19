@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import frames
 from .clock import Clock, SystemClock
@@ -173,26 +173,13 @@ class GimClient:
         self,
         request: bytes,
         label: str,
-        *,
-        conf_type: int | None = None,
-        conf_id: int | None = None,
-        para_id: int | None = None,
-        ind_id: int | None = None,
-        model: ModelParams | None = None,
+        ctx: frames.ReplyContext | None = None,
     ) -> tuple[Exchange, object]:
         """收发一次并走 decode_reply, RES 非 0 时抛 ResponseError."""
         cmd = request[0]
         ex = self._exchange(request, label, frames.response_commands(cmd))
         assert ex.reply is not None
-        reply = frames.decode_reply(
-            cmd,
-            ex.reply,
-            conf_type=conf_type,
-            conf_id=conf_id,
-            para_id=para_id,
-            ind_id=ind_id,
-            model=model,
-        )
+        reply = frames.decode_reply(cmd, ex.reply, ctx)
         self._check(reply)
         return ex, reply.value
 
@@ -203,11 +190,9 @@ class GimClient:
         return None if self.machine is None else self.machine.model
 
     def _control(self, request: bytes, label: str) -> frames.Feedback:
+        """控制帧只使用已缓存的机型参数, 不在控制路径上读配置(避免阻塞安全帧)."""
         model = self.effective_model
-        if model is None:
-            machine = self.machine_params()
-            model = None if machine is None else machine.model
-        _, value = self._query(request, label, model=model)
+        _, value = self._query(request, label, frames.ReplyContext(model=model))
         return value  # type: ignore[return-value]
 
     # --- 只读查询 ---------------------------------------------------------
@@ -235,8 +220,7 @@ class GimClient:
         ex, value = self._query(
             request,
             f"获取配置项 {name}",
-            conf_type=conf_type,
-            conf_id=conf_id,
+            frames.ReplyContext(conf_type=conf_type, conf_id=conf_id),
         )
 
         notes = [spec.note] if spec and spec.note else []
@@ -255,7 +239,7 @@ class GimClient:
         ex, value = self._query(
             frames.encode_read_param(para_id),
             f"获取参数项 {name}",
-            para_id=para_id,
+            frames.ReplyContext(para_id=para_id),
         )
         return Reading(f"param.{para_id:02X}", name, value, "", ex, "32 位无符号整数")
 
@@ -266,7 +250,7 @@ class GimClient:
         ex, value = self._query(
             frames.encode_read_indicator(ind_id),
             f"获取指标项 {name}",
-            ind_id=ind_id,
+            frames.ReplyContext(ind_id=ind_id),
         )
         note = spec.note if spec else ""
         return Reading(f"ind.{ind_id:02X}", name, value, unit, ex, note)
@@ -286,22 +270,32 @@ class GimClient:
                 values[(conf_type, conf_id)] = reading.value
         return MachineParams.from_config_values(values)
 
+    def _with_model_override(self, machine: MachineParams | None) -> MachineParams | None:
+        if machine is None or self.model is None:
+            return machine
+        return replace(
+            machine,
+            gear_ratio=self.model.gear_ratio,
+            torque_constant_nm_per_a=self.model.torque_constant_nm_per_a,
+        )
+
     def machine_params(self, *, refresh: bool = False) -> MachineParams | None:
         """惰性读取并缓存机型参数, 运动与 CLI 共用同一份对象."""
         if refresh or not self._machine_loaded:
-            machine = self.read_machine_params()
-            if machine is not None and self.model is not None:
-                machine = MachineParams(
-                    self.model, machine.rated_current_a, machine.max_motor_rpm
-                )
+            machine = self._with_model_override(self.read_machine_params())
             self.machine = machine
-            self._machine_loaded = True
+            self._machine_loaded = machine is not None and machine.complete
         return self.machine
 
     def attach_machine_params(self, machine: MachineParams | None) -> None:
-        """注入已从其它读数推导好的机型参数, 避免重复读配置."""
-        self.machine = machine
-        self._machine_loaded = True
+        """注入已从其它读数推导好的机型参数, 避免重复读配置.
+
+        不完整或为 None 的结果不锁定缓存, 下次 `machine_params()` 仍会重试读取.
+        """
+        if machine is None:
+            return
+        self.machine = self._with_model_override(machine)
+        self._machine_loaded = self.machine.complete
 
     def _invalidate_machine_params(self) -> None:
         self.machine = None
@@ -423,6 +417,16 @@ class GimClient:
         return ack
 
     def send_raw(self, frame: bytes) -> Exchange:
-        """发送任意 8 字节帧, 按首字节等待应答; 未登记命令显式拒绝."""
+        """发送任意 8 字节帧, 按首字节等待应答; 协议未定义命令显式拒绝.
+
+        已登记应答契约的命令按契约等待; 协议内已定义但手册标注暂不支持的命令
+        (如 0x96) 仍按命令字回显等待, 以便保留任意帧发送能力.
+        """
         frame = frames.check_frame(frame)
-        return self._exchange(frame, "raw", frames.response_commands(frame[0]))
+        try:
+            expect = frames.response_commands(frame[0])
+        except ProtocolError:
+            if frame[0] not in frames.KNOWN_COMMANDS:
+                raise
+            expect = (frame[0],)
+        return self._exchange(frame, "raw", expect)

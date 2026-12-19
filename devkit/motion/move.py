@@ -11,6 +11,17 @@ from .base import MotionMode, MotionPlan, MotionReport, RunWindow, Sample, TickR
 from .common import RAD_S_TO_RPM, check_seconds, finite
 from .events import CommandSent
 
+
+@dataclass
+class MoveReport(MotionReport):
+    """位置模式报告: 记录解算后的绝对目标位置."""
+
+    target_rad: float | None = None
+
+    def detail_fields(self) -> dict:
+        target = None if self.target_rad is None else round(self.target_rad, 5)
+        return {**super().detail_fields(), "target_rad": target}
+
 #: 位置模式默认巡航转速与最短时长
 DEFAULT_CRUISE_RPM = 30.0
 MIN_MOVE_S = 0.2
@@ -29,6 +40,7 @@ class MovePlan(MotionPlan):
 
 class MoveMode(MotionMode):
     kind = "move"
+    report_type = MoveReport
 
     @classmethod
     def plan(
@@ -85,29 +97,31 @@ class MoveMode(MotionMode):
         )
 
     @classmethod
-    def resolve(cls, plan: MovePlan, first: Sample) -> RunWindow:
+    def resolve(cls, plan: MovePlan, first: Sample, report: MoveReport) -> RunWindow:
         assert first.angle_rad is not None
         angle_now = first.angle_rad
-        target = plan.target_rad + angle_now if plan.relative else plan.target_rad
-        delta = target - angle_now
+        target_rad = plan.target_rad + angle_now if plan.relative else plan.target_rad
+        delta = target_rad - angle_now
         if plan.duration_ms is None:
             cruise_rad_s = plan.cruise_rpm / RAD_S_TO_RPM
-            seconds = max(abs(delta) / cruise_rad_s, MIN_MOVE_S)
+            seconds_s = max(abs(delta) / cruise_rad_s, MIN_MOVE_S)
         else:
-            seconds = plan.duration_ms / 1000.0
-        return RunWindow(target=target, duration_s=seconds)
+            seconds_s = plan.duration_ms / 1000.0
+        report.target_rad = target_rad
+        return RunWindow(duration_s=seconds_s)
 
     @classmethod
-    def execute(cls, rt, plan: MovePlan, report: MotionReport, window: RunWindow, t0: float) -> None:
+    def execute(cls, rt, plan: MovePlan, report: MoveReport, window: RunWindow, t0: float) -> None:
         assert window.duration_s is not None
+        assert report.target_rad is not None
         duration_s = window.duration_s
         duration_ms = int(round(duration_s * 1000))
-        report.feedback = rt.position(window.target, duration_ms)
+        report.feedback = rt.position(report.target_rad, duration_ms)
         report.res_command = report.feedback.res_code
         rt.emit(CommandSent(feedback=report.feedback, t0=t0))
 
         def step(ctx, send):
-            return TickResult(rt.sample(ctx.now - t0))
+            return TickResult(rt.sample(ctx.now_s - t0))
 
         rt.run_ticks(
             report,

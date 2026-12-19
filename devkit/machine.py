@@ -46,25 +46,6 @@ class MachineParams:
     max_motor_rpm: float | None = None
 
     @property
-    def gear_ratio(self) -> float:
-        return self.model.gear_ratio
-
-    @property
-    def torque_constant_nm_per_a(self) -> float:
-        return self.model.torque_constant_nm_per_a
-
-    @property
-    def torque_full_scale_nm(self) -> float:
-        return self.model.torque_full_scale_nm
-
-    @property
-    def torque_lsb_nm(self) -> float:
-        return self.model.torque_lsb_nm
-
-    def torque_nm_from_raw(self, torque_int: int) -> float:
-        return self.model.torque_nm_from_raw(torque_int)
-
-    @property
     def torque_limit_nm(self) -> float | None:
         """由 `0x01` 额定电流与 `Kt × 0x11` 推出的力矩指令上限.
 
@@ -73,7 +54,11 @@ class MachineParams:
         """
         if self.rated_current_a is None or not self._is_positive(self.rated_current_a):
             return None
-        return self.rated_current_a * self.torque_constant_nm_per_a * self.gear_ratio
+        return (
+            self.rated_current_a
+            * self.model.torque_constant_nm_per_a
+            * self.model.gear_ratio
+        )
 
     @property
     def output_limit_rpm(self) -> float | None:
@@ -83,9 +68,9 @@ class MachineParams:
         """
         if self.max_motor_rpm is None or not self._is_positive(self.max_motor_rpm):
             return None
-        if not self._is_positive(self.gear_ratio):
+        if not self._is_positive(self.model.gear_ratio):
             return None
-        return self.max_motor_rpm / self.gear_ratio
+        return self.max_motor_rpm / self.model.gear_ratio
 
     @classmethod
     def from_config_values(
@@ -93,13 +78,20 @@ class MachineParams:
     ) -> MachineParams | None:
         """从 `(ConfType, ConfID) -> 值` 构造; 缺少减速比或转矩常数时返回 None."""
         gear_ratio = cls._number(values.get((CONFIG_INT, CONF_GEAR_RATIO)))
-        kt = cls._number(values.get((CONFIG_FLOAT, CONF_TORQUE_CONSTANT)))
-        if gear_ratio is None or kt is None or gear_ratio <= 0 or kt <= 0:
+        torque_constant_nm_per_a = cls._number(
+            values.get((CONFIG_FLOAT, CONF_TORQUE_CONSTANT))
+        )
+        if (
+            gear_ratio is None
+            or torque_constant_nm_per_a is None
+            or gear_ratio <= 0
+            or torque_constant_nm_per_a <= 0
+        ):
             return None
         rated_current = cls._number(values.get((CONFIG_INT, CONF_RATED_CURRENT)))
         max_motor_rpm = cls._number(values.get((CONFIG_INT, CONF_MAX_MOTOR_RPM)))
         return cls(
-            model=ModelParams(gear_ratio, kt),
+            model=ModelParams(gear_ratio, torque_constant_nm_per_a),
             rated_current_a=rated_current,
             max_motor_rpm=max_motor_rpm,
         )

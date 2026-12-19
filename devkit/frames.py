@@ -248,7 +248,7 @@ class ReplySpec:
     command: int
     headers: tuple[int, ...]
     res_index: int
-    decode: ReplyDecoder | None = None
+    decode: ReplyDecoder
 
 
 @dataclass(frozen=True)
@@ -349,10 +349,10 @@ def _decode_feedback(data: bytes, ctx: ReplyContext) -> Feedback:
     if ctx.model is None:
         note = "未提供减速比/转矩常数, 力矩码值不换算为 N·m(AGENTS §2.3-4)"
     else:
-        full_scale = ctx.model.torque_full_scale_nm
-        torque_nm = ctx.model.torque_nm_from_raw(torque_int)
+        full_scale_nm = ctx.model.torque_full_scale_nm
+        torque_nm = torque_int * ctx.model.torque_lsb_nm - full_scale_nm
         note = (
-            f"力矩量程 A = 225×Kt×GR = {full_scale:.3f} N·m, "
+            f"力矩量程 A = 225×Kt×GR = {full_scale_nm:.3f} N·m, "
             f"LSB = {ctx.model.torque_lsb_nm:.4f} N·m"
         )
 
@@ -407,16 +407,20 @@ def response_commands(cmd: int) -> tuple[int, ...]:
     return reply_spec(cmd).headers
 
 
+def _check_reply_header(spec: ReplySpec, data: bytes) -> None:
+    if data[0] not in spec.headers:
+        accepted = "/".join(f"0x{header:02X}" for header in spec.headers)
+        raise ProtocolError(
+            f"期望 0x{spec.command:02X} 应答({accepted}), 实际首字节 0x{data[0]:02X}"
+        )
+
+
 def res_code(frame: bytes, cmd: int | None = None) -> int:
     """取应答帧中的 RES 字节; 拒绝未登记首字节与歧义契约."""
     data = check_frame(frame)
     if cmd is not None:
         spec = reply_spec(cmd)
-        if data[0] not in spec.headers:
-            accepted = "/".join(f"0x{header:02X}" for header in spec.headers)
-            raise ProtocolError(
-                f"期望 0x{spec.command:02X} 应答({accepted}), 实际首字节 0x{data[0]:02X}"
-            )
+        _check_reply_header(spec, data)
         return data[spec.res_index]
     matches = [spec for spec in REPLY_SPECS.values() if data[0] in spec.headers]
     if not matches:
@@ -440,11 +444,7 @@ def decode_reply(
     """单一应答解码入口: 查契约, 校验首字节, 按契约解码载荷."""
     spec = reply_spec(cmd)
     data = check_frame(frame)
-    if data[0] not in spec.headers:
-        accepted = "/".join(f"0x{header:02X}" for header in spec.headers)
-        raise ProtocolError(
-            f"期望 0x{spec.command:02X} 应答({accepted}), 实际首字节 0x{data[0]:02X}"
-        )
+    _check_reply_header(spec, data)
     res = data[spec.res_index]
     ctx = ReplyContext(
         conf_type=conf_type,
@@ -454,7 +454,7 @@ def decode_reply(
         model=model,
         res_code=res,
     )
-    value = None if spec.decode is None else spec.decode(data, ctx)
+    value = spec.decode(data, ctx)
     return DecodedReply(spec.command, data[0], res, data, value)
 
 

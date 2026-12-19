@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 
 from . import operations
@@ -34,32 +33,15 @@ from .errors import (
     TransportError,
 )
 from .motion import MOTION_MODES
-from .operations import (
-    CONFIG_ALIASES,
-    EXIT_INTERRUPTED,
-    EXIT_OK,
-    EXIT_PROTOCOL,
-    EXIT_TRANSPORT,
-    EXIT_USAGE,
-    parse_bitrate,
-    parse_hex_bytes,
-    parse_int_auto,
-    resolve_config_item,
-)
-from .render import (
-    LIVE_FORMAT,
-    JsonRenderer,
-    TextRenderer,
-    ack_payload,
-    format_value,
-    reading_payload,
-)
+from .operations import parse_bitrate, parse_hex_bytes, parse_int_auto
+from .render import JsonRenderer, TextRenderer
 from .transport import CanTransport
 
-# 保留旧导入名, 供外部脚本沿用
-_int_auto = parse_int_auto
-_bitrate = parse_bitrate
-_hex_bytes = parse_hex_bytes
+EXIT_OK = 0
+EXIT_PROTOCOL = 1
+EXIT_USAGE = 2
+EXIT_TRANSPORT = 3
+EXIT_INTERRUPTED = 130
 
 
 def _utf8_stdio() -> None:
@@ -91,15 +73,19 @@ def _make_renderer(args):
     return TextRenderer(show_frames=args.show_frames, verbose=args.verbose)
 
 
-def _run(args, renderer) -> int:
+def _run(args, renderer):
     client = build_client(args)
     try:
         renderer.meta(describe_link(args))
         result = args.operation(client, args, renderer.event_presenter())
         renderer.render(result)
-        return int(result.status)
+        return result
     finally:
         client.close()
+
+
+def _exit_code(result) -> int:
+    return EXIT_OK if result.ok else EXIT_PROTOCOL
 
 
 # --- 参数结构 ----------------------------------------------------------------
@@ -229,42 +215,37 @@ def main(argv: list[str] | None = None) -> int:
     renderer = _make_renderer(args)
 
     try:
-        return int(_run(args, renderer))
+        return _exit_code(_run(args, renderer))
     except ResponseError as exc:
-        _report("应答失败", str(exc), args, EXIT_PROTOCOL)
+        renderer.render_error("应答失败", str(exc), EXIT_PROTOCOL)
         return EXIT_PROTOCOL
     except NoReplyError as exc:
-        _report(
+        renderer.render_error(
             "无应答",
             f"{exc}\n提示: GIM 为严格请求-应答协议, 无应答通常意味着 ID/波特率不符或电驱未上电; "
             "本工具不会改用其它 ID 重试. 电驱处于异常态时也不应答, 可用 `fault` 读取异常码.",
-            args,
             EXIT_PROTOCOL,
         )
         return EXIT_PROTOCOL
     except TransportError as exc:
-        _report("传输层失败", str(exc), args, EXIT_TRANSPORT)
+        renderer.render_error("传输层失败", str(exc), EXIT_TRANSPORT)
         return EXIT_TRANSPORT
     except ProtocolError as exc:
-        _report("协议错误", str(exc), args, EXIT_PROTOCOL)
+        renderer.render_error("协议错误", str(exc), EXIT_PROTOCOL)
         return EXIT_PROTOCOL
     except ConfigError as exc:
-        _report("参数错误", str(exc), args, EXIT_USAGE)
+        renderer.render_error("参数错误", str(exc), EXIT_USAGE)
         return EXIT_USAGE
     except DevkitError as exc:
-        _report("错误", str(exc), args, EXIT_USAGE)
+        renderer.render_error("错误", str(exc), EXIT_USAGE)
         return EXIT_USAGE
     except KeyboardInterrupt:
-        _report("已中断", "若电机仍在使能, 立即执行 `python devkit.py stop`.", args, EXIT_INTERRUPTED)
+        renderer.render_error(
+            "已中断",
+            "若电机仍在使能, 立即执行 `python devkit.py stop`.",
+            EXIT_INTERRUPTED,
+        )
         return EXIT_INTERRUPTED
-
-
-def _report(title: str, message: str, args, code: int) -> None:
-    if getattr(args, "json", False):
-        print(json.dumps({"ok": False, "error": {"title": title, "message": message, "exit_code": code}},
-                         ensure_ascii=False, indent=2))
-    else:
-        print(f"\n[{title}] {message}", file=sys.stderr)
 
 
 if __name__ == "__main__":  # pragma: no cover

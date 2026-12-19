@@ -75,7 +75,6 @@ class MotionRunner:
         t0: float | None = None
         try:
             self.emit(PlanStarted(describe=plan.describe))
-            rt.machine_params()
             report.fault_before = rt.fault_value()
             first = rt.sample(0.0)
             report.angle_start = first.angle_rad
@@ -86,6 +85,7 @@ class MotionRunner:
             report.target = window.target
             report.duration_s = 0.0 if window.duration_s is None else window.duration_s
 
+            rt.machine_params()
             mode.neutralize(rt, plan, report)
             armed = True
             report.res_start = self._start()

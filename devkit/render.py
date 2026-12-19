@@ -40,6 +40,10 @@ from .operations import (
 LIVE_FORMAT = "  t=%5.2fs  rpm=%8.2f  angle=%9.4f rad  temp=%5.1f C  iq=%6.3f A"
 
 
+def _idle_command_label(mode: str) -> str:
+    return "0x93 力矩 0" if mode == "torque" else "0x94 速度 0"
+
+
 # --- 格式化与负载 ------------------------------------------------------------
 def format_value(reading: Reading) -> str:
     if reading.value is None:
@@ -116,8 +120,9 @@ class TerminalPresenter:
         if isinstance(event, PlanStarted):
             self._say(f"\n[运动] {event.describe}")
         elif isinstance(event, Neutralize):
-            what = "0x93 力矩 0" if event.mode == "torque" else "0x94 速度 0"
-            self._say(f"  {what} 覆盖残留指令: RES = 0x{event.res:02X}")
+            self._say(
+                f"  {_idle_command_label(event.mode)} 覆盖残留指令: RES = 0x{event.res:02X}"
+            )
         elif isinstance(event, EnableRetry):
             self._say(
                 f"  0x91 启动 RES = 0x{event.res:02X}, "
@@ -126,15 +131,21 @@ class TerminalPresenter:
         elif isinstance(event, Enable):
             self._say(f"  0x91 启动: RES = 0x{event.res:02X}")
         elif isinstance(event, Hold):
-            what = "0x93 力矩 0" if event.mode == "torque" else "0x94 速度 0"
-            self._say(f"  {what} 保持: RES = 0x{event.res:02X}")
+            self._say(
+                f"  {_idle_command_label(event.mode)} 保持: RES = 0x{event.res:02X}"
+            )
         elif isinstance(event, CommandSent):
             self._command(event)
         elif isinstance(event, Interrupt):
             self._say("  收到中断, 按实际转速缓停后发 0x92")
         elif isinstance(event, Ramp):
             if event.phase == "ramp_up":
-                self._say(f"  缓启动 {event.seconds:g} s: 0 -> {event.target:g}")
+                target = (
+                    event.target_rpm
+                    if event.target_rpm is not None
+                    else event.target_nm
+                )
+                self._say(f"  缓启动 {event.seconds:g} s: 0 -> {target:g}")
         elif isinstance(event, Decel):
             self._decel(event)
         elif isinstance(event, Settled):
@@ -194,12 +205,13 @@ class TerminalPresenter:
     def _decel(self, event: Decel) -> None:
         if event.mode == "speed":
             self._say(
-                f"  缓停止 {event.seconds:.2f} s: {event.from_value:+.1f} RPM -> 0 "
-                f"({event.rate:g} RPM/s)"
+                f"  缓停止 {event.seconds:.2f} s: {event.from_rpm:+.1f} RPM -> 0 "
+                f"({event.rate_rpm_s:g} RPM/s)"
             )
         else:
+            from_torque_nm = 0.0 if event.from_torque_nm is None else event.from_torque_nm
             self._say(
-                f"  缓释放 {event.seconds:.2f} s: {event.from_value:g} -> 0 N·m(轴未转)"
+                f"  缓释放 {event.seconds:.2f} s: {from_torque_nm:g} -> 0 N·m(轴未转)"
             )
 
     def _sample(self, event: SampleTaken) -> None:
@@ -236,13 +248,18 @@ class TextRenderer:
         *,
         show_frames: bool = False,
         verbose: bool = False,
+        error_stream: TextIO | None = None,
     ) -> None:
         self.stream = sys.stdout if stream is None else stream
+        self.error_stream = sys.stderr if error_stream is None else error_stream
         self.show_frames = show_frames
         self.verbose = verbose
 
     def meta(self, text: str) -> None:
         print(text, file=self.stream)
+
+    def render_error(self, title: str, message: str, code: int) -> None:
+        print(f"\n[{title}] {message}", file=self.error_stream)
 
     def event_presenter(self) -> TerminalPresenter:
         return TerminalPresenter(self.stream)
@@ -356,6 +373,19 @@ class JsonRenderer:
 
     def meta(self, text: str) -> None:
         print(text, file=self.meta_stream)
+
+    def render_error(self, title: str, message: str, code: int) -> None:
+        self._dump(
+            {
+                "ok": False,
+                "error": {
+                    "title": title,
+                    "message": message,
+                    "exit_code": code,
+                },
+            },
+            indent=2,
+        )
 
     def event_presenter(self) -> NullPresenter:
         return NullPresenter()

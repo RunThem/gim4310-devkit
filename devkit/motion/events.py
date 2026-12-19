@@ -7,12 +7,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING, Callable, Literal, Union
 
 from ..models import Feedback
 
 if TYPE_CHECKING:
     from .base import Sample
+
+CommandMode = Literal["speed", "torque"]
+RampPhase = Literal["ramp_up", "cruise"]
+FloatState = Literal["idle", "driven", "decay", "free"]
 
 
 @dataclass(frozen=True)
@@ -23,7 +27,7 @@ class PlanStarted:
 @dataclass(frozen=True)
 class Neutralize:
     res: int
-    mode: str
+    mode: CommandMode
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ class EnableRetry:
 @dataclass(frozen=True)
 class Hold:
     res: int
-    mode: str
+    mode: CommandMode
 
 
 @dataclass(frozen=True)
@@ -57,18 +61,19 @@ class Interrupt:
 
 @dataclass(frozen=True)
 class Ramp:
-    phase: str
-    target: float
-    seconds: float
+    phase: RampPhase
+    target_rpm: float | None = None
+    target_nm: float | None = None
+    seconds: float = 0.0
 
 
 @dataclass(frozen=True)
 class Decel:
-    mode: str
+    mode: CommandMode
     seconds: float
-    from_value: float
     from_rpm: float
-    rate: float
+    rate_rpm_s: float
+    from_torque_nm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -113,7 +118,7 @@ class FloatModeStarted:
 
 @dataclass(frozen=True)
 class FloatStateChanged:
-    state: str
+    state: FloatState
     rpm: float
 
 

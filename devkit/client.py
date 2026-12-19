@@ -169,6 +169,33 @@ class GimClient:
         reply = frames.decode_reply(cmd, ex.reply)
         return Ack(cmd, reply.res_code, ex)
 
+    def _query(
+        self,
+        request: bytes,
+        label: str,
+        *,
+        conf_type: int | None = None,
+        conf_id: int | None = None,
+        para_id: int | None = None,
+        ind_id: int | None = None,
+        model: ModelParams | None = None,
+    ) -> tuple[Exchange, object]:
+        """收发一次并走 decode_reply, RES 非 0 时抛 ResponseError."""
+        cmd = request[0]
+        ex = self._exchange(request, label, frames.response_commands(cmd))
+        assert ex.reply is not None
+        reply = frames.decode_reply(
+            cmd,
+            ex.reply,
+            conf_type=conf_type,
+            conf_id=conf_id,
+            para_id=para_id,
+            ind_id=ind_id,
+            model=model,
+        )
+        self._check(reply)
+        return ex, reply.value
+
     @property
     def effective_model(self) -> ModelParams | None:
         if self.model is not None:
@@ -176,34 +203,27 @@ class GimClient:
         return None if self.machine is None else self.machine.model
 
     def _control(self, request: bytes, label: str) -> frames.Feedback:
-        cmd = request[0]
-        ex = self._exchange(request, label, frames.response_commands(cmd))
-        assert ex.reply is not None
-        reply = frames.decode_reply(cmd, ex.reply, model=self.effective_model)
-        self._check(reply)
-        return reply.value  # type: ignore[return-value]
+        model = self.effective_model
+        if model is None:
+            machine = self.machine_params()
+            model = None if machine is None else machine.model
+        _, value = self._query(request, label, model=model)
+        return value  # type: ignore[return-value]
 
     # --- 只读查询 ---------------------------------------------------------
     def read_version(self) -> Reading:
         request = frames.encode_get_version()
-        ex = self._exchange(request, "获取版本", frames.response_commands(frames.CMD_VERSION))
-        assert ex.reply is not None
-        reply = frames.decode_reply(frames.CMD_VERSION, ex.reply)
-        self._check(reply)
+        ex, value = self._query(request, "获取版本")
         return Reading(
-            "version", "固件版本", reply.value, "", ex,
+            "version", "固件版本", value, "", ex,
             "版本号编码手册未定义, 仅按 32 位无符号整数呈现", "hex8",
         )
 
     def read_fault(self) -> Reading:
         """`B2` 获取异常."""
-        request = frames.encode_get_fault()
-        ex = self._exchange(request, "获取异常", frames.response_commands(frames.CMD_FAULT))
-        assert ex.reply is not None
-        reply = frames.decode_reply(frames.CMD_FAULT, ex.reply)
-        self._check(reply)
+        ex, value = self._query(frames.encode_get_fault(), "获取异常")
         return Reading(
-            "fault", "异常状态", reply.value, "", ex, describe_fault(reply.value), "hex2"
+            "fault", "异常状态", value, "", ex, describe_fault(value), "hex2"
         )
 
     def read_config(self, conf_type: int, conf_id: int) -> Reading:
@@ -212,13 +232,12 @@ class GimClient:
         key = config_key(conf_type, conf_id)
         unit = spec.unit if spec else ""
         request = frames.encode_read_config(conf_type, conf_id)
-        ex = self._exchange(request, f"获取配置项 {name}", frames.response_commands(frames.CMD_READ_CONFIG))
-        assert ex.reply is not None
-        reply = frames.decode_reply(
-            frames.CMD_READ_CONFIG, ex.reply, conf_type=conf_type, conf_id=conf_id
+        ex, value = self._query(
+            request,
+            f"获取配置项 {name}",
+            conf_type=conf_type,
+            conf_id=conf_id,
         )
-        self._check(reply)
-        value = reply.value
 
         notes = [spec.note] if spec and spec.note else []
         if spec is not None and spec.position_16bit:
@@ -233,24 +252,24 @@ class GimClient:
     def read_param(self, para_id: int) -> Reading:
         spec = param_spec(para_id)
         name = spec.name if spec else f"参数项 0x{para_id:02X}"
-        request = frames.encode_read_param(para_id)
-        ex = self._exchange(request, f"获取参数项 {name}", frames.response_commands(frames.CMD_READ_PARAM))
-        assert ex.reply is not None
-        reply = frames.decode_reply(frames.CMD_READ_PARAM, ex.reply, para_id=para_id)
-        self._check(reply)
-        return Reading(f"param.{para_id:02X}", name, reply.value, "", ex, "32 位无符号整数")
+        ex, value = self._query(
+            frames.encode_read_param(para_id),
+            f"获取参数项 {name}",
+            para_id=para_id,
+        )
+        return Reading(f"param.{para_id:02X}", name, value, "", ex, "32 位无符号整数")
 
     def read_indicator(self, ind_id: int) -> Reading:
         spec = indicator_spec(ind_id)
         name = spec.name if spec else f"指标项 0x{ind_id:02X}"
         unit = spec.unit if spec else ""
-        request = frames.encode_read_indicator(ind_id)
-        ex = self._exchange(request, f"获取指标项 {name}", frames.response_commands(frames.CMD_INDICATOR))
-        assert ex.reply is not None
-        reply = frames.decode_reply(frames.CMD_INDICATOR, ex.reply, ind_id=ind_id)
-        self._check(reply)
+        ex, value = self._query(
+            frames.encode_read_indicator(ind_id),
+            f"获取指标项 {name}",
+            ind_id=ind_id,
+        )
         note = spec.note if spec else ""
-        return Reading(f"ind.{ind_id:02X}", name, reply.value, unit, ex, note)
+        return Reading(f"ind.{ind_id:02X}", name, value, unit, ex, note)
 
     # --- 机型参数 ---------------------------------------------------------
     def read_machine_params(self) -> MachineParams | None:
@@ -259,6 +278,8 @@ class GimClient:
         for conf_type, conf_id in MACHINE_CONFIG_ITEMS:
             try:
                 reading = self.read_config(conf_type, conf_id)
+            except NoReplyError:
+                break
             except ProtocolError:
                 continue
             if reading.ok and reading.value is not None:
@@ -281,6 +302,10 @@ class GimClient:
         """注入已从其它读数推导好的机型参数, 避免重复读配置."""
         self.machine = machine
         self._machine_loaded = True
+
+    def _invalidate_machine_params(self) -> None:
+        self.machine = None
+        self._machine_loaded = False
 
     def indicator(self, ind_id: int) -> float | None:
         """只取数值的便捷读法(运动监视用); 失败返回 None."""
@@ -327,6 +352,7 @@ class GimClient:
                 readings.append(
                     self._safe(f"param.{spec.para_id:02X}", spec.name, self.read_param, spec.para_id)
                 )
+        self.attach_machine_params(MachineParams.from_readings(readings))
         return readings
 
     def _safe_config(self, conf_type: int, conf_id: int) -> Reading:
@@ -374,7 +400,9 @@ class GimClient:
             raise ConfigError(f"配置项 {spec.key}({spec.name})只读, 不可写")
         request = frames.encode_write_config(conf_type, conf_id, value)
         label = f"修改配置项 {spec.name}" if spec else f"修改配置项 {conf_type:02X}/{conf_id:02X}"
-        return self._ack(request, label)
+        ack = self._ack(request, label)
+        self._invalidate_machine_params()
+        return ack
 
     def write_param(self, para_id: int, value: int) -> Ack:
         """`0xA1` 修改参数项(控制环增益)."""
@@ -384,17 +412,17 @@ class GimClient:
 
     def refresh_config(self) -> Ack:
         """`0x82` 刷新配置, 使已修改的配置项生效."""
-        return self._ack(frames.encode_refresh_config(), "刷新配置")
+        ack = self._ack(frames.encode_refresh_config(), "刷新配置")
+        self._invalidate_machine_params()
+        return ack
 
     def reset_config(self) -> Ack:
         """`0x81` 重置配置: 全部配置项回默认值."""
-        return self._ack(frames.encode_reset_config(), "重置配置")
+        ack = self._ack(frames.encode_reset_config(), "重置配置")
+        self._invalidate_machine_params()
+        return ack
 
     def send_raw(self, frame: bytes) -> Exchange:
-        """发送任意 8 字节帧, 按首字节等待应答."""
+        """发送任意 8 字节帧, 按首字节等待应答; 未登记命令显式拒绝."""
         frame = frames.check_frame(frame)
-        try:
-            expect = frames.response_commands(frame[0])
-        except ProtocolError:
-            expect = (frame[0],)
-        return self._exchange(frame, "raw", expect)
+        return self._exchange(frame, "raw", frames.response_commands(frame[0]))

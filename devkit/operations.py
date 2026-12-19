@@ -28,12 +28,6 @@ from .models import (
 )
 from .motion import MotionEvent, MotionReport, MotionRunner
 
-EXIT_OK = 0
-EXIT_PROTOCOL = 1
-EXIT_USAGE = 2
-EXIT_TRANSPORT = 3
-EXIT_INTERRUPTED = 130
-
 #: 配置项别名 -> (ConfType, ConfID), 供 `config get/set <别名>`
 CONFIG_ALIASES: dict[str, tuple[int, int]] = {
     "poles": (CONFIG_INT, 0x00),
@@ -115,10 +109,6 @@ class ReadingsResult:
     def ok(self) -> bool:
         return all(reading.ok for reading in self.readings)
 
-    @property
-    def status(self) -> int:
-        return EXIT_OK if self.ok else EXIT_PROTOCOL
-
 
 @dataclass(frozen=True)
 class WriteResult:
@@ -128,8 +118,8 @@ class WriteResult:
     note: str = ""
 
     @property
-    def status(self) -> int:
-        return EXIT_OK if self.ack.ok else EXIT_PROTOCOL
+    def ok(self) -> bool:
+        return self.ack.ok
 
 
 @dataclass(frozen=True)
@@ -138,8 +128,8 @@ class StopResult:
     rpm_after: float | None
 
     @property
-    def status(self) -> int:
-        return EXIT_OK if self.ack.ok else EXIT_PROTOCOL
+    def ok(self) -> bool:
+        return self.ack.ok
 
 
 @dataclass(frozen=True)
@@ -148,8 +138,8 @@ class RawResult:
     exchange: Exchange
 
     @property
-    def status(self) -> int:
-        return EXIT_OK
+    def ok(self) -> bool:
+        return self.exchange.reply is not None
 
 
 @dataclass(frozen=True)
@@ -157,17 +147,16 @@ class MotionResult:
     report: MotionReport
 
     @property
-    def status(self) -> int:
-        return EXIT_OK if self.report.ok else EXIT_PROTOCOL
+    def ok(self) -> bool:
+        return self.report.ok
 
 
 Presenter = Callable[[MotionEvent], None]
 
 
 # --- 只读 --------------------------------------------------------------------
-def _derived_readings(readings: list[Reading]) -> list[tuple[tuple[int, int], Reading]]:
+def _derived_readings(machine: MachineParams | None) -> list[tuple[tuple[int, int], Reading]]:
     """由同一份 MachineParams 推导输出转速上限与力矩指令上限."""
-    machine = MachineParams.from_readings(readings)
     if machine is None:
         return []
     derived: list[tuple[tuple[int, int], Reading]] = []
@@ -214,7 +203,9 @@ def _insert_derived(
 
 def status(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None) -> ReadingsResult:
     readings = client.snapshot(full=args.full)
-    return ReadingsResult(_insert_derived(readings, _derived_readings(readings)))
+    return ReadingsResult(
+        _insert_derived(readings, _derived_readings(client.machine_params()))
+    )
 
 
 def read(client: GimClient, args: argparse.Namespace, presenter: Presenter | None = None) -> ReadingsResult:

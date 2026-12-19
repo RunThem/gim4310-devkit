@@ -13,7 +13,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
 from devkit import frames, operations
-from devkit.cli import build_parser, main as cli_main
+from devkit.cli import EXIT_PROTOCOL, build_parser, main as cli_main
 from devkit.client import Ack, Exchange, GimClient, Reading
 from devkit.defaults import DEFAULT_CHANNEL, DEFAULT_INTERFACE, default_interface_channel
 from devkit.errors import ConfigError, NoReplyError, ProtocolError, ResponseError, TransportError
@@ -45,8 +45,6 @@ from devkit.motion import (
     Stopped,
 )
 from devkit.operations import (
-    EXIT_OK,
-    EXIT_PROTOCOL,
     MotionResult,
     RawResult,
     ReadingsResult,
@@ -170,7 +168,6 @@ class FeedbackDecodeTest(unittest.TestCase):
         self.assertAlmostEqual(feedback.speed_rad_s, 0.2698, places=3)
         self.assertEqual(feedback.torque_int, 128)
         self.assertAlmostEqual(feedback.torque_nm, -126.56, places=2)
-        self.assertAlmostEqual(model.torque_nm_from_raw(128), -126.56, places=2)
 
     def test_torque_requires_model(self):
         feedback = frames.decode_feedback(bytes.fromhex("9300288000800080"))
@@ -219,7 +216,7 @@ class MachineParamsTest(unittest.TestCase):
         self.assertEqual(machine.model, ModelParams(10.0, 0.45))
         self.assertAlmostEqual(machine.torque_limit_nm or 0.0, 54.0, places=6)
         self.assertAlmostEqual(machine.output_limit_rpm or 0.0, 460.0, places=6)
-        self.assertAlmostEqual(machine.torque_full_scale_nm, 1012.5, places=6)
+        self.assertAlmostEqual(machine.model.torque_full_scale_nm, 1012.5, places=6)
 
     def test_missing_required_model_params_returns_none(self):
         self.assertIsNone(MachineParams.from_config_values({}))
@@ -357,6 +354,28 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(len(self.transport.sent), sent_before)
         self.assertIs(self.client.effective_model, machine.model)
 
+    def test_snapshot_attaches_machine_params_from_readings(self):
+        self.client.snapshot()
+        machine = self.client.machine
+        self.assertIsNotNone(machine)
+        sent_before = len(self.transport.sent)
+        self.assertIs(self.client.machine_params(), machine)
+        self.assertEqual(len(self.transport.sent), sent_before)
+
+    def test_write_config_invalidates_machine_cache(self):
+        first = self.client.machine_params()
+        self.assertIsNotNone(first)
+        self.assertTrue(self.client.write_config(0x00, 0x11, 10).ok)
+        second = self.client.machine_params()
+        self.assertIsNot(second, first)
+        assert second is not None
+        self.assertAlmostEqual(second.model.gear_ratio, 10.0, places=6)
+
+    def test_send_raw_rejects_unknown_command_without_sending(self):
+        with self.assertRaises(ProtocolError):
+            self.client.send_raw(bytes([0x99, 0, 0, 0, 0, 0, 0, 0]))
+        self.assertEqual(self.transport.sent, [])
+
 
 class FakeClockSharingTest(unittest.TestCase):
     def test_fake_transport_shares_injected_clock_with_drive(self):
@@ -406,6 +425,7 @@ class ControlApiTest(unittest.TestCase):
         feedback = client.speed(30, 300)
         self.assertEqual(feedback.res_code, 0)
         self.assertEqual(feedback.command, frames.CMD_SPEED)
+        self.assertIsNotNone(feedback.torque_nm)
 
         clock.sleep(0.2)
         drive._advance(clock.now())
@@ -557,10 +577,10 @@ class CliSmokeTest(unittest.TestCase):
         return result, drive, client, transport
 
     def test_status(self):
-        result, _, _, _ = self._run(["status"])
+        result, _, client, _ = self._run(["status"])
         self.assertIsInstance(result, ReadingsResult)
-        self.assertEqual(result.status, EXIT_OK)
         self.assertTrue(result.ok)
+        self.assertIsNotNone(client.machine)
         keys = [reading.key for reading in result.readings]
         self.assertEqual(keys[0], "fault")
         self.assertIn("version", keys)
@@ -572,11 +592,11 @@ class CliSmokeTest(unittest.TestCase):
         self.assertAlmostEqual(derived["derived.output_limit_rpm"], 300.0 / 9.0, places=3)
         self.assertAlmostEqual(derived["derived.torque_limit_nm"], 40.5, places=3)
 
-    def test_status_status_is_protocol_error_when_reading_fails(self):
+    def test_status_is_not_ok_when_reading_fails(self):
         drive = MockGimDrive()
         drive.configs.pop((0x00, 0x16))
         result, _, _, _ = self._run(["status"], drive=drive)
-        self.assertEqual(result.status, EXIT_PROTOCOL)
+        self.assertFalse(result.ok)
 
     def test_link_options_work_before_and_after_subcommand(self):
         options = [
@@ -644,8 +664,8 @@ class CliSmokeTest(unittest.TestCase):
         result, drive, _, _ = self._run(["spin", "--rpm", "30", "--sec", "0.3"])
         self.assertIsInstance(result, MotionResult)
         report = result.report
+        self.assertTrue(result.ok, report.error)
         self.assertTrue(report.ok, report.error)
-        self.assertEqual(result.status, EXIT_OK)
         self.assertAlmostEqual(report.ramp_applied_s or 0.0, 0.3, places=6)
         self.assertAlmostEqual(report.decel_s or 0.0, 0.5, places=6)
         self.assertEqual(report.stop_res, [0])
@@ -876,6 +896,21 @@ class RendererTest(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertEqual(payload, {"ok": True, "readings": []})
 
+    def test_renderers_format_errors(self):
+        out, err = io.StringIO(), io.StringIO()
+        TextRenderer(out, error_stream=err).render_error(
+            "无应答", "timeout", EXIT_PROTOCOL
+        )
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("[无应答] timeout", err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        JsonRenderer(out, err).render_error("无应答", "timeout", EXIT_PROTOCOL)
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["title"], "无应答")
+        self.assertEqual(payload["error"]["exit_code"], EXIT_PROTOCOL)
+
     def test_terminal_presenter_renders_typed_events(self):
         out = io.StringIO()
         presenter = TerminalPresenter(out)
@@ -899,7 +934,7 @@ class RendererTest(unittest.TestCase):
             HoldModeStarted(limit_iq_a=1.5, max_rpm=10.0, hz=50.0),
             FloatModeStarted(decay_rpm_s=5.0, max_rpm=20.0, hz=100.0),
             FloatStateChanged(state="decay", rpm=12.3),
-            Decel(mode="speed", seconds=0.5, from_value=20.0, from_rpm=20.0, rate=120.0),
+            Decel(mode="speed", seconds=0.5, from_rpm=20.0, rate_rpm_s=120.0),
             Settled(feedback=feedback),
             Stopped(stop_res=(0,), fault_after=0),
         ]

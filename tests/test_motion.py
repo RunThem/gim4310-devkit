@@ -194,6 +194,8 @@ class TypedEventTest(unittest.TestCase):
         rig.runner.on_event = events.append
         report = rig.runner.run(SpinMode.plan(20, 0.2))
         self.assertTrue(report.ok, report.error)
+        sent_commands = [bytes(frame.data)[0] for frame in rig.transport.sent]
+        self.assertEqual(sent_commands[0], frames.CMD_FAULT)
         self.assertIsInstance(events[0], PlanStarted)
         self.assertTrue(
             any(isinstance(event, Neutralize) and event.mode == "speed" for event in events)

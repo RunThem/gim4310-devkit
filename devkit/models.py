@@ -72,10 +72,6 @@ class ModelParams:
     def torque_lsb_nm(self) -> float:
         return 2.0 * self.torque_full_scale_nm / 4095.0
 
-    def torque_nm_from_raw(self, torque_int: int) -> float:
-        """把 12 位力矩码换算为 N·m(唯一换算公式)."""
-        return int(torque_int) * self.torque_lsb_nm - self.torque_full_scale_nm
-
 
 @dataclass
 class Feedback:

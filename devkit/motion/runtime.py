@@ -213,7 +213,10 @@ class MotionRuntime:
             value, phase = ramp_in_setpoint(target, ctx.elapsed, duration_s, applied_s)
             if phase != phase_prev:
                 phase_prev = phase
-                self.emit(Ramp(phase=phase, target=target, seconds=applied_s))
+                if command_mode == "torque":
+                    self.emit(Ramp(phase=phase, target_nm=target, seconds=applied_s))
+                else:
+                    self.emit(Ramp(phase=phase, target_rpm=target, seconds=applied_s))
             remaining_ms = max(1, int(round((deadline - ctx.now) * 1000.0)))
             send(command_mode, value, min(remaining_ms, self.setpoint_ms))
             sample = self.sample(self.clock.now() - t0)
@@ -280,9 +283,8 @@ class MotionRuntime:
             Decel(
                 mode="speed",
                 seconds=report.decel_s,
-                from_value=start_rpm,
-                from_rpm=report.decel_from_rpm,
-                rate=decel_rpm_s,
+                from_rpm=start_rpm,
+                rate_rpm_s=decel_rpm_s,
             )
         )
         self._ramp_to_zero(

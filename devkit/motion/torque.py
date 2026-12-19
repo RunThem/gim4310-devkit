@@ -158,9 +158,9 @@ class TorqueMode(MotionMode):
             Decel(
                 mode="torque",
                 seconds=report.decel_s,
-                from_value=start_torque,
                 from_rpm=report.decel_from_rpm,
-                rate=0.0,
+                rate_rpm_s=0.0,
+                from_torque_nm=start_torque,
             )
         )
         rt.release_torque(report, t0, start_torque, report.decel_s)

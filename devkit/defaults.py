@@ -13,6 +13,8 @@ CAN ID, 上位机 ID 与波特率只在重新上电时切换; `0x82` 刷新不�
 
 from __future__ import annotations
 
+import sys
+
 #: 电驱 CAN ID(发帧目标), 配置项 0x12; 出厂默认 1
 DEFAULT_DRIVE_ID = 0x001
 
@@ -22,9 +24,21 @@ DEFAULT_HOST_ID = 0
 #: CAN 波特率 bps, 配置项 0x18; 出厂值 5 实测对应 500 kbps
 DEFAULT_BITRATE = 500_000
 
-#: PEAK PCAN-USB 的通道与 python-can 后端
-DEFAULT_CHANNEL = "PCAN_USBBUS1"
-DEFAULT_INTERFACE = "pcan"
+
+def default_interface_channel(platform: str | None = None) -> tuple[str, str]:
+    """按平台返回默认的 (python-can 后端, 通道).
+
+    Windows 用 PEAK PCAN-Basic 的 pcan 后端; Linux 用内核 SocketCAN (can0);
+    其它平台回退到 pcan / PCAN_USBBUS1.
+    """
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("linux"):
+        return "socketcan", "can0"
+    return "pcan", "PCAN_USBBUS1"
+
+
+#: python-can 后端与通道, 按当前平台选择: Windows pcan, Linux socketcan
+DEFAULT_INTERFACE, DEFAULT_CHANNEL = default_interface_channel()
 
 #: 单次应答超时与重试次数
 DEFAULT_TIMEOUT_S = 0.25

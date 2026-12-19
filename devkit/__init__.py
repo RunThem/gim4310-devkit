@@ -5,7 +5,7 @@
     from devkit import GimClient, frames
     from devkit.transport import CanTransport
 
-    with CanTransport("PCAN_USBBUS1", 500_000, "pcan") as link:
+    with CanTransport() as link:          # Windows pcan, Linux socketcan
         with GimClient(link, 1) as motor:
             motor.read_fault()
             motor.start()

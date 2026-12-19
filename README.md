@@ -45,6 +45,21 @@ SteadyWin GIM4310-10 关节电机与 GDS34 驱动板的公开资料整理, 面�
 | [04-联机与调试](docs/04-联机与调试.md) | 连接参数, 出厂默认, 36 V 电池平台配置, 只读体检, 设备发现, 校准, 升级, 无应答排查 |
 | [05-踩坑与已知限制](docs/05-踩坑与已知限制.md) | 已验证行为, 数据冲突, 未确认清单 |
 
+## 安装与运行
+
+使用 Python >= 3.10, 依赖只有 `python-can`:
+
+```bash
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+python devkit.py status
+python -m unittest discover -s tests
+python tools/check_punctuation.py --all
+```
+
+`python-can` 在 `devkit/transport.py` 中延迟导入, 离线子命令与测试不打开 CAN 适配器; 连接真实设备时另需安装对应 CAN 驱动: Windows 默认 `pcan` / `PCAN_USBBUS1` (需 PEAK PCAN-Basic), Linux 默认 `socketcan` / `can0` (需先启用 `sudo ip link set can0 up type can bitrate 500000`).
+
 ## 快速开始
 
 1. 断电接线. 6 pin 针序原厂图未更新, 先按 [02-接口与接线](docs/02-接口与接线.md) 核对再上电.

@@ -9,6 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from .defaults import DEFAULT_CHANNEL, DEFAULT_INTERFACE
 from .errors import TransportError
 from .frames import FRAME_LEN
 
@@ -44,13 +45,13 @@ class Transport(ABC):
 
 
 class CanTransport(Transport):
-    """基于 python-can 的真实 CAN 通道(默认 pcan / PCAN_USBBUS1)."""
+    """基于 python-can 的真实 CAN 通道(默认按平台: Windows pcan, Linux socketcan)."""
 
     def __init__(
         self,
-        channel: str = "PCAN_USBBUS1",
+        channel: str = DEFAULT_CHANNEL,
         bitrate: int = 500_000,
-        interface: str = "pcan",
+        interface: str = DEFAULT_INTERFACE,
     ) -> None:
         self.channel = channel
         self.bitrate = int(bitrate)

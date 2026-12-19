@@ -79,6 +79,7 @@ NAMED_FILES = frozenset(
 EXCLUDED_DIRS = frozenset(
     {
         ".git",
+        ".venv",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",

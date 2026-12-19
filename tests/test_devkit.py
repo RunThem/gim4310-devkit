@@ -15,8 +15,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from devkit import frames
-from devkit.cli import main as cli_main
+from devkit.cli import build_parser, main as cli_main
 from devkit.client import GimClient
+from devkit.defaults import DEFAULT_CHANNEL, DEFAULT_INTERFACE, default_interface_channel
 from devkit.errors import ConfigError, NoReplyError, ProtocolError, ResponseError, TransportError
 from devkit.models import CONFIG_INT, ModelParams, config_position_to_rad, describe_fault
 from devkit.transport import CanFrame, CanTransport, Transport
@@ -355,6 +356,22 @@ class CanTransportTest(unittest.TestCase):
         transport = CanTransport(channel="NO_SUCH_CHANNEL", interface="no_such_backend")
         with self.assertRaises(TransportError):
             transport.open()
+
+
+class PlatformDefaultsTest(unittest.TestCase):
+    def test_platform_link_defaults(self):
+        self.assertEqual(default_interface_channel("linux"), ("socketcan", "can0"))
+        self.assertEqual(default_interface_channel("linux2"), ("socketcan", "can0"))
+        self.assertEqual(default_interface_channel("win32"), ("pcan", "PCAN_USBBUS1"))
+        self.assertEqual(default_interface_channel("darwin"), ("pcan", "PCAN_USBBUS1"))
+
+    def test_transport_and_cli_use_platform_defaults(self):
+        transport = CanTransport()
+        self.assertEqual(transport.interface, DEFAULT_INTERFACE)
+        self.assertEqual(transport.channel, DEFAULT_CHANNEL)
+        args = build_parser().parse_args(["version"])
+        self.assertEqual(args.interface, DEFAULT_INTERFACE)
+        self.assertEqual(args.channel, DEFAULT_CHANNEL)
 
 
 class CliSmokeTest(unittest.TestCase):

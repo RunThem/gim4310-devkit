@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from . import frames, models
 from .client import Ack, Exchange, GimClient, Reading
+from .clock import Clock, SystemClock
 from .defaults import (
     DEFAULT_BITRATE,
     DEFAULT_CHANNEL,
@@ -53,6 +54,8 @@ __all__ = [
     "frames",
     "models",
     "GimClient",
+    "Clock",
+    "SystemClock",
     "Reading",
     "Exchange",
     "Ack",

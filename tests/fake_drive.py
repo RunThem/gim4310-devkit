@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import math
 import struct
-import time
 from dataclasses import dataclass, field
 
+from devkit.clock import Clock, SystemClock
 from devkit.frames import (
     CMD_ABORT,
     CMD_CLEAR_FAULT,
@@ -116,6 +116,20 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+class VirtualClock(Clock):
+    """测试用虚拟时钟: sleep 立即推进虚拟秒数."""
+
+    def __init__(self, start: float = 0.0) -> None:
+        self._now = float(start)
+
+    def now(self) -> float:
+        return self._now
+
+    def sleep(self, seconds: float) -> None:
+        if seconds > 0:
+            self._now += float(seconds)
+
+
 @dataclass
 class MockGimDrive:
     """一个会应答也会"转动"的假电驱."""
@@ -141,13 +155,23 @@ class MockGimDrive:
     friction_nm: float = 0.02
     max_speed_rad_s: float = 60.0
     restart_lockout_s: float = 0.35
+    clock: Clock = field(default_factory=SystemClock, repr=False)
     _target: float = field(default=0.0, repr=False)
     _duration_s: float = field(default=0.0, repr=False)
     _cruise_rad_s: float = field(default=1.0, repr=False)
-    _clock: float = field(default_factory=time.monotonic, repr=False)
+    _clock: float | None = field(default=None, repr=False)
     _heat: float = field(default=0.0, repr=False)
     _stopped_at: float | None = field(default=None, repr=False)
     _pending: tuple | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self._clock is None:
+            self._clock = self.clock.now()
+
+    def set_clock(self, clock: Clock) -> None:
+        """切换共享时间源并重置内部时间基准(测试夹具用)."""
+        self.clock = clock
+        self._clock = clock.now()
 
     @property
     def rpm(self) -> float:
@@ -179,7 +203,8 @@ class MockGimDrive:
             self._cruise_rad_s = min(max(step / max(self._duration_s, 1e-3), 0.05), self.max_speed_rad_s)
 
     def _advance(self, now: float) -> None:
-        dt = now - self._clock
+        previous = self._clock if self._clock is not None else now
+        dt = now - previous
         self._clock = now
         if dt <= 0:
             return
@@ -220,7 +245,7 @@ class MockGimDrive:
         self.temp_c += (target_temp - self.temp_c) * 0.05 * dt
 
     def feedback(self, command: int) -> bytes:
-        self._advance(time.monotonic())
+        self._advance(self.clock.now())
         pos_int = int(((self.angle_rad - POSITION_MIN_RAD) % POSITION_SPAN_RAD) / POSITION_SPAN_RAD * 65535.0) & 0xFFFF
         speed_int = int(_clamp(round((self.omega_rad_s - SPEED_MIN_RAD_S) / SPEED_SPAN_RAD_S * 4095.0), 0, 4095))
         full = TORQUE_SCALE_NM_PER_UNIT * float(self.configs[(CONFIG_FLOAT, 0x03)]) * float(self.configs[(0x00, 0x11)])
@@ -238,7 +263,7 @@ class MockGimDrive:
         data = bytes(frame)
         if len(data) != FRAME_LEN:
             return None
-        self._advance(time.monotonic())
+        self._advance(self.clock.now())
         cmd = data[0]
 
         if cmd == CMD_VERSION:
@@ -291,7 +316,7 @@ class MockGimDrive:
         if cmd in (CMD_START, CMD_STOP, CMD_ABORT):
             self.control_log.append(cmd)
             if cmd == CMD_START:
-                now = time.monotonic()
+                now = self.clock.now()
                 if (
                     not self.enabled
                     and self._stopped_at is not None
@@ -304,7 +329,7 @@ class MockGimDrive:
                     self._command(*self._pending)
             elif cmd == CMD_STOP:
                 self.enabled = False
-                self._stopped_at = time.monotonic()
+                self._stopped_at = self.clock.now()
                 self.rest()
             return bytes([cmd, 0x00, 0, 0, 0, 0, 0, 0])
 
@@ -355,8 +380,13 @@ class MockGimDrive:
 class FakeTransport(Transport):
     """把 MockGimDrive 包装成 Transport; 发送即产生待收应答."""
 
-    def __init__(self, drive: MockGimDrive | None = None) -> None:
-        self.drive = drive or MockGimDrive()
+    def __init__(self, drive: MockGimDrive | None = None, clock: Clock | None = None) -> None:
+        if drive is None:
+            drive = MockGimDrive(clock=clock) if clock is not None else MockGimDrive()
+        elif clock is not None:
+            drive.set_clock(clock)
+        self.drive = drive
+        self.clock = drive.clock
         self.sent: list[CanFrame] = []
         self._pending: list[CanFrame] = []
         self.closed = False
@@ -370,13 +400,31 @@ class FakeTransport(Transport):
             return
         reply = self.drive.handle(payload)
         if reply is not None:
-            self._pending.append(CanFrame(self.drive.reply_id, bytes(reply), time.monotonic()))
+            self._pending.append(CanFrame(self.drive.reply_id, bytes(reply), self.clock.now()))
 
     def recv(self, timeout_s: float) -> CanFrame | None:
         if self._pending:
             return self._pending.pop(0)
-        if timeout_s > 0:
-            time.sleep(min(timeout_s, 0.002))
+        self.clock.sleep(timeout_s)
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class RecordingTransport(Transport):
+    """记录发送内容的假传输层, 不产生应答."""
+
+    def __init__(self, clock: Clock | None = None) -> None:
+        self.clock = clock if clock is not None else SystemClock()
+        self.sent: list[CanFrame] = []
+        self.closed = False
+
+    def send(self, arbitration_id: int, data: bytes) -> None:
+        self.sent.append(CanFrame(int(arbitration_id), bytes(data)))
+
+    def recv(self, timeout_s: float) -> CanFrame | None:
+        self.clock.sleep(timeout_s)
         return None
 
     def close(self) -> None:

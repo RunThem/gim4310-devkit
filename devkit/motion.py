@@ -50,12 +50,12 @@ Duration 到期不停车, `0x97` 中止也不停车.
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 from . import frames
 from .client import GimClient
+from .clock import Clock
 from .errors import ConfigError, DevkitError, ProtocolError, ResponseError
 from .models import (
     IND_BOARD_TEMP,
@@ -421,6 +421,28 @@ class Sample:
 
 
 @dataclass
+class TickContext:
+    """一拍节拍的上下文."""
+
+    now: float          # 本拍开始时刻(秒)
+    elapsed: float      # 距节拍起点时长(秒)
+    dt: float           # 与上一拍的间隔(秒), 首拍为 0
+    index: int          # 拍号, 从 0 开始
+
+
+@dataclass
+class TickResult:
+    """节拍回调的返回值: 本拍样本; done 为 True 时结束循环."""
+
+    sample: Sample
+    done: bool = False
+
+
+SendCommand = Callable[[str, float, int | None], frames.Feedback]
+TickStep = Callable[[TickContext, SendCommand], TickResult]
+
+
+@dataclass
 class MotionReport:
     kind: str
     describe: str
@@ -555,8 +577,7 @@ class MotionRunner:
         on_event: Event | None = None,
         start_retries: int = 3,
         restart_delay_s: float = 0.5,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
+        clock: Clock | None = None,
     ) -> None:
         if not 0 < hz <= 200:
             raise ConfigError(f"监视频率 {hz} Hz 超出范围 (0, 200]")
@@ -566,8 +587,7 @@ class MotionRunner:
         self.setpoint_ms = max(1, int(round(self.period_s * 1000.0)))
         self.start_retries = max(0, int(start_retries))
         self.restart_delay_s = float(restart_delay_s)
-        self.clock = clock
-        self.sleep = sleep
+        self.clock = client.clock if clock is None else clock
         self.on_event = on_event
 
     def emit(self, kind: str, **payload: object) -> None:
@@ -801,7 +821,7 @@ class MotionRunner:
                 report.res_hold = client.speed(0.0, plan.hold_ms).res_code
                 self.emit("hold", res=report.res_hold, mode="speed")
 
-            t0 = self.clock()
+            t0 = self.clock.now()
             if plan.mode == "position":
                 report.feedback = client.position(target_rad, duration_ms)
                 report.res_command = report.feedback.res_code
@@ -840,7 +860,7 @@ class MotionRunner:
             if armed:
                 report.executed = True
                 if t0 is not None:
-                    report.total_s = self.clock() - t0
+                    report.total_s = self.clock.now() - t0
                 self._safe_stop(report)
         return report
 
@@ -852,7 +872,7 @@ class MotionRunner:
         while res != 0 and attempt < self.start_retries:
             attempt += 1
             self.emit("enable_retry", res=res, attempt=attempt, delay_s=self.restart_delay_s)
-            self.sleep(self.restart_delay_s)
+            self.clock.sleep(self.restart_delay_s)
             res = client.start().res_code
         return res
 
@@ -875,12 +895,6 @@ class MotionRunner:
             max(temps) if temps else None,
             self.client.indicator(IND_IQ),
         )
-
-    def _send_setpoint(
-        self, plan: MotionPlan, value: float, duration_ms: int | None = None
-    ) -> frames.Feedback:
-        """按计划类型下发一拍目标; 不指定 Duration 时写一个控制周期."""
-        return self._send_command(plan.mode, value, duration_ms)
 
     def _send_command(self, mode: str, value: float, duration_ms: int | None = None) -> frames.Feedback:
         duration = self.setpoint_ms if duration_ms is None else max(0, int(duration_ms))
@@ -907,6 +921,73 @@ class MotionRunner:
             return None
         return float(max_motor_rpm) / float(ratio)
 
+    def _run_ticks(
+        self,
+        report: MotionReport,
+        *,
+        start_s: float,
+        deadline_s: float | None,
+        step: TickStep,
+        book_first: bool = True,
+        start_delay_s: float = 0.0,
+        include_deadline_tick: bool = False,
+        relative_schedule: bool = False,
+    ) -> None:
+        """统一的节拍循环: 排程, sleep, deadline, 发送记账与样本记录.
+
+        每拍回调只负责本模式的读取, 状态推进, 模式事件与采样构造; 控制帧通过循环传入的
+        `send` 下发. `book_first` 为 True 时把首拍应答记入报告并发出 command 事件;
+        停止段与位置监视不重复记账. `start_delay_s` 是首拍前的额外等待(用于 settle).
+        `include_deadline_tick` 为 True 时, sleep 跨过 deadline 仍执行该拍(位置监视
+        与 settle 需要边界采样). `relative_schedule` 为 True 时下一拍从本拍处理结束时
+        起算一个周期, 保持 settle 原先的固定等待语义.
+        """
+        first = book_first
+        next_t = start_s + start_delay_s
+        previous_t = next_t
+        index = 0
+
+        def send(mode: str, value: float, duration_ms: int | None = None) -> frames.Feedback:
+            nonlocal first
+            feedback = self._send_command(mode, value, duration_ms)
+            report.last_command = value
+            if first:
+                report.feedback = feedback
+                report.res_command = feedback.res_code
+                self.emit("command", feedback=feedback, t0=start_s)
+                first = False
+            return feedback
+
+        while True:
+            now = self.clock.now()
+            if deadline_s is not None and now >= deadline_s:
+                break
+            if next_t > now:
+                self.clock.sleep(next_t - now)
+                now = self.clock.now()
+                if (
+                    not include_deadline_tick
+                    and deadline_s is not None
+                    and now >= deadline_s
+                ):
+                    break
+            if not relative_schedule:
+                next_t += self.period_s
+            ctx = TickContext(
+                now=now,
+                elapsed=now - start_s,
+                dt=max(0.0, now - previous_t),
+                index=index,
+            )
+            previous_t = now
+            index += 1
+            result = step(ctx, send)
+            self._record(report, result.sample)
+            if relative_schedule:
+                next_t = self.clock.now() + self.period_s
+            if result.done:
+                break
+
     def _run_hold(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float | None) -> None:
         """静止保持模式: 0x94 目标速度 0, 力超限时改为跟随实测转速让出.
 
@@ -924,21 +1005,10 @@ class MotionRunner:
             hz=1.0 / self.period_s,
         )
 
-        deadline = None if duration_s is None else t0 + duration_s
-        next_t = t0
         last_feedback: frames.Feedback | None = None
-        first = True
-        while True:
-            now = self.clock()
-            if deadline is not None and now >= deadline:
-                break
-            if next_t > now:
-                self.sleep(next_t - now)
-                now = self.clock()
-                if deadline is not None and now >= deadline:
-                    break
-            next_t += self.period_s
 
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            nonlocal last_feedback
             measured = self._current_rpm()
             if measured is None and last_feedback is not None:
                 measured = last_feedback.speed_rpm
@@ -951,17 +1021,10 @@ class MotionRunner:
                 iq_a=iq_a,
                 max_rpm=limit,
             )
-
-            feedback = self._send_command("speed", target)
+            feedback = send("speed", target)
             last_feedback = feedback
-            report.last_command = target
-            if first:
-                report.feedback = feedback
-                report.res_command = feedback.res_code
-                self.emit("command", feedback=feedback, t0=t0)
-                first = False
             sample = Sample(
-                self.clock() - t0,
+                self.clock.now() - t0,
                 measured,
                 self.client.indicator(IND_OUTPUT_ANGLE),
                 float(feedback.temp_c),
@@ -969,46 +1032,34 @@ class MotionRunner:
                 command=target,
                 command_mode="speed",
             )
-            self._record(report, sample)
+            return TickResult(sample)
 
+        deadline = None if duration_s is None else t0 + duration_s
+        self._run_ticks(report, start_s=t0, deadline_s=deadline, step=step)
         if duration_s is None:
-            report.duration_s = self.clock() - t0
+            report.duration_s = self.clock.now() - t0
         self._stop_from_current(report, plan, t0)
 
     def _run_ramped(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float) -> None:
         """速度/力矩模式: 运行段按斜坡下发, 运行时长结束后按实际转速缓停."""
         deadline = t0 + duration_s
         applied = report.ramp_applied_s or 0.0
-        first = True
         phase_prev = ""
-        next_t = t0
-        while True:
-            now = self.clock()
-            if now >= deadline:
-                break
-            if next_t > now:
-                self.sleep(next_t - now)
-                now = self.clock()
-                if now >= deadline:
-                    break
-            next_t += self.period_s
-            value, phase = ramp_in_setpoint(plan.value, now - t0, duration_s, applied)
+
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            nonlocal phase_prev
+            value, phase = ramp_in_setpoint(plan.value, ctx.elapsed, duration_s, applied)
             if phase != phase_prev:
                 phase_prev = phase
                 self.emit("ramp", phase=phase, target=plan.value, seconds=applied)
-            remaining_ms = max(1, int(round((deadline - now) * 1000.0)))
-            feedback = self._send_setpoint(plan, value, min(remaining_ms, self.setpoint_ms))
-            report.last_command = value
-            if first:
-                report.feedback = feedback
-                report.res_command = feedback.res_code
-                self.emit("command", feedback=feedback, t0=t0)
-                first = False
-            sample = self._sample(self.clock() - t0)
+            remaining_ms = max(1, int(round((deadline - ctx.now) * 1000.0)))
+            send(plan.mode, value, min(remaining_ms, self.setpoint_ms))
+            sample = self._sample(self.clock.now() - t0)
             sample.command = value
             sample.command_mode = plan.mode
-            self._record(report, sample)
+            return TickResult(sample)
 
+        self._run_ticks(report, start_s=t0, deadline_s=deadline, step=step)
         self._stop_from_current(report, plan, t0)
 
     def _run_float(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float | None) -> None:
@@ -1024,24 +1075,11 @@ class MotionRunner:
         )
 
         controller = FloatController()
-        deadline = None if duration_s is None else t0 + duration_s
-        last_t = t0
-        next_t = t0
         last_feedback: frames.Feedback | None = None
-        first = True
-        while True:
-            now = self.clock()
-            if deadline is not None and now >= deadline:
-                break
-            if next_t > now:
-                self.sleep(next_t - now)
-                now = self.clock()
-                if deadline is not None and now >= deadline:
-                    break
-            next_t += self.period_s
-            dt = min(HOLD_DT_MAX_S, max(0.0, now - last_t))
-            last_t = now
 
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            nonlocal last_feedback
+            dt = min(HOLD_DT_MAX_S, max(0.0, ctx.dt))
             measured = self._current_rpm()
             if measured is None and last_feedback is not None:
                 measured = last_feedback.speed_rpm
@@ -1052,16 +1090,10 @@ class MotionRunner:
             mode, target = controller.step(measured, dt, plan.decay_rpm_s, limit)
             if controller.state != prev_state:
                 self.emit("float_state", state=controller.state, rpm=measured)
-            feedback = self._send_command(mode, target)
+            feedback = send(mode, target)
             last_feedback = feedback
-            report.last_command = target
-            if first:
-                report.feedback = feedback
-                report.res_command = feedback.res_code
-                self.emit("command", feedback=feedback, t0=t0)
-                first = False
             sample = Sample(
-                self.clock() - t0,
+                self.clock.now() - t0,
                 measured,
                 feedback.pos_rad,
                 float(feedback.temp_c),
@@ -1069,10 +1101,12 @@ class MotionRunner:
                 command=target,
                 command_mode=mode,
             )
-            self._record(report, sample)
+            return TickResult(sample)
 
+        deadline = None if duration_s is None else t0 + duration_s
+        self._run_ticks(report, start_s=t0, deadline_s=deadline, step=step)
         if duration_s is None:
-            report.duration_s = self.clock() - t0
+            report.duration_s = self.clock.now() - t0
         self._stop_from_current(report, plan, t0)
 
     def _stop_from_current(self, report: MotionReport, plan: MotionPlan, t0: float) -> None:
@@ -1131,32 +1165,24 @@ class MotionRunner:
                   from_rpm=report.decel_from_rpm, rate=plan.decel_rpm_s)
 
         seconds = report.decel_s
-        t_start = self.clock()
-        next_t = t_start
-        first = True
-        while True:
-            now = self.clock()
-            elapsed = now - t_start
-            if elapsed >= seconds:
-                break
-            if next_t > now:
-                self.sleep(next_t - now)
-                now = self.clock()
-                elapsed = now - t_start
-                if elapsed >= seconds:
-                    break
-            next_t += self.period_s
-            value = start_rpm * (1.0 - smoothstep(elapsed / seconds))
-            self._send_command(
-                "speed", value, first_duration_ms if first else None
-            )
-            first = False
-            report.last_command = value
-            sample = self._sample(self.clock() - t0)
+        t_start = self.clock.now()
+
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            value = start_rpm * (1.0 - smoothstep(ctx.elapsed / seconds))
+            duration_ms = first_duration_ms if ctx.index == 0 else None
+            send("speed", value, duration_ms)
+            sample = self._sample(self.clock.now() - t0)
             sample.command = value
             sample.command_mode = "speed"
-            self._record(report, sample)
+            return TickResult(sample)
 
+        self._run_ticks(
+            report,
+            start_s=t_start,
+            deadline_s=t_start + seconds,
+            step=step,
+            book_first=False,
+        )
         zero = self._send_command("speed", 0.0)
         report.last_command = 0.0
         report.res_zero = zero.res_code
@@ -1164,28 +1190,23 @@ class MotionRunner:
 
     def _release_torque(self, report: MotionReport, t0: float, start_torque: float, seconds: float) -> None:
         """轴未转时只把力矩指令缓释放到 0."""
-        t_start = self.clock()
-        next_t = t_start
-        while True:
-            now = self.clock()
-            elapsed = now - t_start
-            if elapsed >= seconds:
-                break
-            if next_t > now:
-                self.sleep(next_t - now)
-                now = self.clock()
-                elapsed = now - t_start
-                if elapsed >= seconds:
-                    break
-            next_t += self.period_s
-            value = float(start_torque) * (1.0 - smoothstep(elapsed / seconds))
-            self._send_command("torque", value)
-            report.last_command = value
-            sample = self._sample(self.clock() - t0)
+        t_start = self.clock.now()
+
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            value = float(start_torque) * (1.0 - smoothstep(ctx.elapsed / seconds))
+            send("torque", value)
+            sample = self._sample(self.clock.now() - t0)
             sample.command = value
             sample.command_mode = "torque"
-            self._record(report, sample)
+            return TickResult(sample)
 
+        self._run_ticks(
+            report,
+            start_s=t_start,
+            deadline_s=t_start + seconds,
+            step=step,
+            book_first=False,
+        )
         zero = self._send_command("torque", 0.0)
         report.last_command = 0.0
         report.res_zero = zero.res_code
@@ -1197,16 +1218,27 @@ class MotionRunner:
         速度环跟随斜坡有滞后, 斜坡归零时轴可能还有几 RPM; 立刻断使能等于在残余
         转速下撤掉力矩, 正是要规避的抽搐. 最多等 SETTLE_MAX_S, 读不到转速不等.
         """
-        settle_until = self.clock() + SETTLE_MAX_S
-        while self.clock() < settle_until:
-            self.sleep(self.period_s)
-            self._send_command("speed", 0.0)
-            sample = self._sample(self.clock() - t0)
+        t_start = self.clock.now()
+        settle_until = t_start + SETTLE_MAX_S
+
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            send("speed", 0.0)
+            sample = self._sample(self.clock.now() - t0)
             sample.command = 0.0
             sample.command_mode = "speed"
-            self._record(report, sample)
-            if sample.rpm is None or abs(sample.rpm) <= SETTLE_RPM:
-                break
+            done = sample.rpm is None or abs(sample.rpm) <= SETTLE_RPM
+            return TickResult(sample, done=done)
+
+        self._run_ticks(
+            report,
+            start_s=t_start,
+            deadline_s=settle_until,
+            step=step,
+            book_first=False,
+            start_delay_s=self.period_s,
+            include_deadline_tick=True,
+            relative_schedule=True,
+        )
 
     def _ease_down(self, report: MotionReport, plan: MotionPlan, t0: float) -> None:
         """中断时在 0x92 之前从当前转速缓停; 尽力而为, 不覆盖原错误."""
@@ -1219,16 +1251,17 @@ class MotionRunner:
             self.emit("error", message=report.error)
 
     def _monitor(self, report: MotionReport, t0: float, duration_s: float) -> None:
-        deadline = t0 + duration_s
-        next_t = t0
-        while True:
-            now = self.clock()
-            if now >= deadline:
-                break
-            self.sleep(max(0.0, next_t - now))
-            now = self.clock()
-            next_t += self.period_s
-            self._record(report, self._sample(now - t0))
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            return TickResult(self._sample(ctx.now - t0))
+
+        self._run_ticks(
+            report,
+            start_s=t0,
+            deadline_s=t0 + duration_s,
+            step=step,
+            book_first=False,
+            include_deadline_tick=True,
+        )
 
     def _record(self, report: MotionReport, sample: Sample) -> None:
         report.samples.append(sample)
@@ -1254,7 +1287,7 @@ class MotionRunner:
             report.stop_res.append(res)
             if res == 0:
                 break
-            self.sleep(STOP_GAP_S)
+            self.clock.sleep(STOP_GAP_S)
         report.rpm_after_stop = self.client.indicator(IND_OUTPUT_RPM)
         report.fault_after = self._fault_value()
         self.emit("stop", stop_res=list(report.stop_res), fault_after=report.fault_after)

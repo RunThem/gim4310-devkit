@@ -9,7 +9,6 @@ import io
 import json
 import math
 import struct
-import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -20,26 +19,9 @@ from devkit.client import GimClient
 from devkit.defaults import DEFAULT_CHANNEL, DEFAULT_INTERFACE, default_interface_channel
 from devkit.errors import ConfigError, NoReplyError, ProtocolError, ResponseError, TransportError
 from devkit.models import CONFIG_INT, ModelParams, config_position_to_rad, describe_fault
-from devkit.transport import CanFrame, CanTransport, Transport
+from devkit.transport import CanTransport
 
-from tests.fake_drive import FakeTransport, MockGimDrive
-
-
-class RecordingTransport(Transport):
-    """记录发送内容的假传输层, 不产生应答."""
-
-    def __init__(self) -> None:
-        self.sent: list[CanFrame] = []
-        self.closed = False
-
-    def send(self, arbitration_id: int, data: bytes) -> None:
-        self.sent.append(CanFrame(int(arbitration_id), bytes(data)))
-
-    def recv(self, timeout_s: float):
-        return None
-
-    def close(self) -> None:
-        self.closed = True
+from tests.fake_drive import FakeTransport, MockGimDrive, RecordingTransport, VirtualClock
 
 
 class FrameLayoutTest(unittest.TestCase):
@@ -164,9 +146,12 @@ class WrongEchoDrive(MockGimDrive):
 
 class ClientTest(unittest.TestCase):
     def setUp(self):
-        self.drive = MockGimDrive()
-        self.transport = FakeTransport(self.drive)
-        self.client = GimClient(self.transport, self.drive.drive_id, timeout_s=0.02, retries=0)
+        self.clock = VirtualClock()
+        self.drive = MockGimDrive(clock=self.clock)
+        self.transport = FakeTransport(self.drive, self.clock)
+        self.client = GimClient(
+            self.transport, self.drive.drive_id, timeout_s=0.02, retries=0, clock=self.clock
+        )
         self.addCleanup(self.client.close)
 
     def test_read_version(self):
@@ -194,8 +179,11 @@ class ClientTest(unittest.TestCase):
         self.assertAlmostEqual(self.client.read_indicator(0x00).value, 48.0, places=5)
 
     def test_read_indicator_rejects_wrong_echo(self):
-        drive = WrongEchoDrive()
-        client = GimClient(FakeTransport(drive), drive.drive_id, timeout_s=0.02, retries=0)
+        clock = VirtualClock()
+        drive = WrongEchoDrive(clock=clock)
+        client = GimClient(
+            FakeTransport(drive, clock), drive.drive_id, timeout_s=0.02, retries=0, clock=clock
+        )
         self.addCleanup(client.close)
         with self.assertRaises(ProtocolError):
             client.read_indicator(0x00)
@@ -228,28 +216,57 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(readings[0].value, 0)
 
 
-class ControlApiTest(unittest.TestCase):
-    def _client(self, drive: MockGimDrive, **kwargs) -> GimClient:
-        client = GimClient(FakeTransport(drive), drive.drive_id, timeout_s=0.02, retries=0, **kwargs)
+class FakeClockSharingTest(unittest.TestCase):
+    def test_fake_transport_shares_injected_clock_with_drive(self):
+        clock = VirtualClock()
+        drive = MockGimDrive()
+        transport = FakeTransport(drive, clock)
+        self.assertIs(drive.clock, clock)
+        self.assertIs(transport.clock, clock)
+        client = GimClient(
+            transport, drive.drive_id, timeout_s=0.02, retries=0, clock=clock
+        )
         self.addCleanup(client.close)
-        return client
+        client.start()
+        client.speed(30, 300)
+        clock.sleep(0.2)
+        self.assertAlmostEqual(client.read_indicator(0x14).value, 30.0, delta=2.0)
+
+
+class ControlApiTest(unittest.TestCase):
+    def _client(self, drive: MockGimDrive | None = None, **kwargs) -> tuple[MockGimDrive, VirtualClock, GimClient]:
+        clock = VirtualClock()
+        if drive is None:
+            drive = MockGimDrive(clock=clock)
+        client = GimClient(
+            FakeTransport(drive, clock),
+            drive.drive_id,
+            timeout_s=0.02,
+            retries=0,
+            clock=clock,
+            **kwargs,
+        )
+        self.addCleanup(client.close)
+        return drive, clock, client
 
     def test_speed_roundtrip_and_feedback(self):
-        drive = MockGimDrive()
-        client = self._client(drive)
+        drive, clock, client = self._client()
 
         pending = client.speed(30, 300)
         self.assertEqual(pending.res_code, 0)
-        drive._advance(time.monotonic() + 0.2)
+        clock.sleep(0.2)
+        drive._advance(clock.now())
         self.assertEqual(drive.rpm, 0.0)
         self.assertTrue(client.start().ok)
-        drive._advance(time.monotonic() + 0.2)
+        clock.sleep(0.2)
+        drive._advance(clock.now())
         self.assertAlmostEqual(drive.rpm, 30.0, delta=2.0)
         feedback = client.speed(30, 300)
         self.assertEqual(feedback.res_code, 0)
         self.assertEqual(feedback.command, frames.CMD_SPEED)
 
-        drive._advance(time.monotonic() + 0.2)
+        clock.sleep(0.2)
+        drive._advance(clock.now())
         self.assertAlmostEqual(drive.rpm, 30.0, delta=2.0)
         self.assertAlmostEqual(client.read_indicator(0x14).value, drive.rpm, places=3)
 
@@ -258,8 +275,7 @@ class ControlApiTest(unittest.TestCase):
         self.assertEqual(drive.control_log, [0x94, 0x91, 0x94, 0x92])
 
     def test_position_and_torque_requests(self):
-        drive = MockGimDrive()
-        client = self._client(drive)
+        drive, _, client = self._client()
         client.start()
         fb = client.position(0.5, 500)
         self.assertEqual(fb.res_code, 0)
@@ -273,18 +289,17 @@ class ControlApiTest(unittest.TestCase):
 
     def test_duration_expiry_does_not_stop_motion(self):
         """实机定案: Duration 到期不停车, 只有 0x92 能停."""
-        drive = MockGimDrive()
-        client = self._client(drive)
+        drive, clock, client = self._client()
         client.start()
         client.speed(30, 300)
-        drive._advance(time.monotonic() + 1.0)
+        clock.sleep(1.0)
+        drive._advance(clock.now())
         self.assertAlmostEqual(drive.rpm, 30.0, delta=0.5)
         client.stop()
         self.assertEqual(drive.rpm, 0.0)
 
     def test_write_config_persists_and_readonly_item_is_refused(self):
-        drive = MockGimDrive()
-        client = self._client(drive)
+        drive, _, client = self._client()
 
         ack = client.write_config(0x00, 0x11, 11)
         self.assertTrue(ack.ok)
@@ -299,32 +314,35 @@ class ControlApiTest(unittest.TestCase):
             client.write_config(0x00, 0x15, 1)  # 断电位置: 只读寄存器
 
     def test_send_raw(self):
-        drive = MockGimDrive()
-        client = self._client(drive)
+        _, _, client = self._client()
         exchange = client.send_raw(frames.encode_read_param(0x04))
         self.assertEqual(frames.decode_param_value(exchange.reply), 200)
 
     def test_send_raw_checks_frame_length(self):
-        client = self._client(MockGimDrive())
+        _, _, client = self._client()
         with self.assertRaises(Exception):
             client.send_raw(b"\xB1\x00\x00")
 
 
 class NoReplyTest(unittest.TestCase):
     def test_timeout_raises_and_retries_once(self):
-        transport = RecordingTransport()
-        client = GimClient(transport, 0x01, timeout_s=0.02, retries=0)
+        clock = VirtualClock()
+        transport = RecordingTransport(clock)
+        client = GimClient(transport, 0x01, timeout_s=0.02, retries=0, clock=clock)
         with self.assertRaises(NoReplyError):
             client.read_version()
         self.assertEqual(len(transport.sent), 1)
+        self.assertAlmostEqual(clock.now(), 0.02, places=9)
 
     def test_timeout_retries_default_twice(self):
-        transport = RecordingTransport()
-        client = GimClient(transport, 0x01, timeout_s=0.02)
+        clock = VirtualClock()
+        transport = RecordingTransport(clock)
+        client = GimClient(transport, 0x01, timeout_s=0.02, clock=clock)
         with self.assertRaises(NoReplyError) as ctx:
             client.read_version()
         self.assertEqual(len(transport.sent), 3)
         self.assertEqual(ctx.exception.attempts, 3)
+        self.assertAlmostEqual(clock.now(), 0.06, places=9)
 
 
 class CanTransportTest(unittest.TestCase):
@@ -380,10 +398,14 @@ class CliSmokeTest(unittest.TestCase):
     """全部走假电驱, 不打开适配器."""
 
     def _run(self, argv: list[str], drive: MockGimDrive | None = None) -> tuple[int, str, str, MockGimDrive]:
-        drive = drive or MockGimDrive()
+        clock = VirtualClock()
+        if drive is None:
+            drive = MockGimDrive(clock=clock)
 
         def fake_build(args) -> GimClient:
-            return GimClient(FakeTransport(drive), drive.drive_id, timeout_s=0.05, retries=1)
+            return GimClient(
+                FakeTransport(drive, clock), drive.drive_id, timeout_s=0.05, retries=1, clock=clock
+            )
 
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("devkit.cli.build_client", fake_build), redirect_stdout(out), redirect_stderr(err):
@@ -411,7 +433,10 @@ class CliSmokeTest(unittest.TestCase):
 
         def fake_build(args) -> GimClient:
             captured.update(vars(args))
-            return GimClient(FakeTransport(drive), drive.drive_id, timeout_s=0.05, retries=1)
+            clock = VirtualClock()
+            return GimClient(
+                FakeTransport(drive, clock), drive.drive_id, timeout_s=0.05, retries=1, clock=clock
+            )
 
         options = [
             "--id", "7", "--bitrate", "1M", "--channel", "can0", "--interface", "socketcan",

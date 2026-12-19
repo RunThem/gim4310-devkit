@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 
 from . import frames
+from .clock import Clock, SystemClock
 from .defaults import DEFAULT_DRIVE_ID, DEFAULT_RETRIES, DEFAULT_TIMEOUT_S
 from .errors import ConfigError, NoReplyError, ProtocolError, ResponseError
 from .models import (
@@ -90,6 +90,7 @@ class GimClient:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         retries: int = DEFAULT_RETRIES,
         model: ModelParams | None = None,
+        clock: Clock | None = None,
     ) -> None:
         if transport is None:
             raise ConfigError("必须提供传输层")
@@ -97,6 +98,7 @@ class GimClient:
         self.timeout_s = float(timeout_s)
         self.retries = max(0, int(retries))
         self.model = model
+        self.clock = clock if clock is not None else SystemClock()
         self._transport = transport
 
     # --- 生命周期 ---------------------------------------------------------
@@ -112,7 +114,7 @@ class GimClient:
     # --- 底层收发 ---------------------------------------------------------
     def _wait_reply(self, expect_cmds: tuple[int, ...], deadline: float) -> bytes | None:
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - self.clock.now()
             if remaining <= 0:
                 return None
             incoming = self._transport.recv(remaining)
@@ -133,11 +135,11 @@ class GimClient:
     ) -> Exchange:
         tries = self.retries + 1 if attempts is None else max(1, int(attempts))
         for _ in range(tries):
-            started = time.monotonic()
+            started = self.clock.now()
             self._transport.send(self.drive_id, request)
             reply = self._wait_reply(expect_cmds, started + self.timeout_s)
             if reply is not None:
-                return Exchange(label, request, reply, (time.monotonic() - started) * 1000.0)
+                return Exchange(label, request, reply, (self.clock.now() - started) * 1000.0)
         raise NoReplyError(
             f"等待 0x{expect_cmds[0]:02X} 应答超时({self.timeout_s * 1000:.0f} ms × {tries} 次)",
             request,

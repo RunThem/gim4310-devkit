@@ -24,12 +24,24 @@ from devkit.motion import (
     FLOAT_RELEASE_ERROR_RPM,
     FLOAT_START_RPM,
     MIN_MOVE_S,
+    CommandSent,
+    Decel,
+    Enable,
+    EnableRetry,
     FloatController,
     FloatMode,
+    FloatModeStarted,
+    FloatStateChanged,
     HoldMode,
+    HoldModeStarted,
     MotionRunner,
     MoveMode,
+    Neutralize,
+    PlanStarted,
+    SampleTaken,
+    Settled,
     SpinMode,
+    Stopped,
     TorqueMode,
     decel_seconds,
     hold_target,
@@ -137,12 +149,12 @@ class EnableSequenceTest(unittest.TestCase):
         """实机在停止后 0.3~0.4 s 内拒绝启动: 第二次运行必须重试到成功."""
         rig = make_runner()
         self.assertTrue(rig.runner.run(SpinMode.plan(20, 0.2)).ok)
-        events: list[str] = []
-        rig.runner.on_event = lambda kind, payload: events.append(kind)
+        events = []
+        rig.runner.on_event = events.append
         second = rig.runner.run(SpinMode.plan(20, 0.2))
         self.assertTrue(second.ok, second.error)
         self.assertEqual(second.res_start, 0)
-        self.assertIn("enable_retry", events)
+        self.assertTrue(any(isinstance(event, EnableRetry) for event in events))
         self.assertFalse(rig.drive.enabled)
         rig.client.close()
 
@@ -171,6 +183,61 @@ class EnableSequenceTest(unittest.TestCase):
         self.assertEqual(tail[-1], 0xB2)  # 复检异常
         self.assertFalse(rig.drive.enabled)
         rig.client.close()
+
+
+class TypedEventTest(unittest.TestCase):
+    """运动层通过类型化事件向外汇报, 不依赖字符串 kind/payload."""
+
+    def test_spin_emits_typed_events_and_converts_feedback_torque(self):
+        rig = make_runner()
+        events = []
+        rig.runner.on_event = events.append
+        report = rig.runner.run(SpinMode.plan(20, 0.2))
+        self.assertTrue(report.ok, report.error)
+        self.assertIsInstance(events[0], PlanStarted)
+        self.assertTrue(
+            any(isinstance(event, Neutralize) and event.mode == "speed" for event in events)
+        )
+        self.assertTrue(any(isinstance(event, Enable) and event.res == 0 for event in events))
+        commands = [event for event in events if isinstance(event, CommandSent)]
+        self.assertTrue(commands)
+        self.assertEqual(commands[0].feedback.command, frames.CMD_SPEED)
+        self.assertIsNotNone(commands[0].feedback.torque_nm)
+        self.assertTrue(any(isinstance(event, SampleTaken) for event in events))
+        self.assertTrue(
+            any(isinstance(event, Decel) and event.mode == "speed" for event in events)
+        )
+        self.assertTrue(any(isinstance(event, Settled) for event in events))
+        stopped = [event for event in events if isinstance(event, Stopped)]
+        self.assertTrue(stopped)
+        self.assertEqual(stopped[-1].stop_res, (0,))
+
+    def test_hold_and_float_emit_mode_events(self):
+        hold_events = []
+        hold_rig = make_runner()
+        hold_rig.runner.on_event = hold_events.append
+        self.assertTrue(
+            hold_rig.runner.run(
+                HoldMode.plan(seconds=0.06, ramp_s=0.05, decel_rpm_s=480)
+            ).ok
+        )
+        self.assertTrue(any(isinstance(event, HoldModeStarted) for event in hold_events))
+
+        float_events = []
+        float_rig = make_runner()
+        float_rig.runner.on_event = float_events.append
+        self.assertTrue(
+            float_rig.runner.run(
+                FloatMode.plan(seconds=0.06, ramp_s=0.05, decel_rpm_s=480)
+            ).ok
+        )
+        self.assertTrue(any(isinstance(event, FloatModeStarted) for event in float_events))
+        self.assertTrue(
+            any(
+                isinstance(event, Neutralize) and event.mode == "torque"
+                for event in float_events
+            )
+        )
 
 
 class RampTest(unittest.TestCase):
@@ -349,9 +416,13 @@ class RampTest(unittest.TestCase):
         rig = make_runner()
         fired = False
 
-        def interrupt(kind: str, payload: dict) -> None:
+        def interrupt(event) -> None:
             nonlocal fired
-            if kind == "sample" and not fired and (payload["sample"].command or 0.0) > 5.0:
+            if (
+                isinstance(event, SampleTaken)
+                and not fired
+                and (event.sample.command or 0.0) > 5.0
+            ):
                 fired = True
                 raise KeyboardInterrupt
 
@@ -371,8 +442,8 @@ class AlwaysStopTest(unittest.TestCase):
     def test_keyboard_interrupt_still_stops(self) -> None:
         rig = make_runner()
 
-        def interrupt(kind: str, payload: dict) -> None:
-            if kind == "sample":
+        def interrupt(event) -> None:
+            if isinstance(event, SampleTaken):
                 raise KeyboardInterrupt
 
         rig.runner.on_event = interrupt
@@ -519,9 +590,13 @@ class HoldTest(unittest.TestCase):
         rig = make_runner()
         injected = False
 
-        def inject(kind: str, payload: dict) -> None:
+        def inject(event) -> None:
             nonlocal injected
-            if kind == "sample" and not injected and payload["sample"].t >= 0.02:
+            if (
+                isinstance(event, SampleTaken)
+                and not injected
+                and event.sample.t >= 0.02
+            ):
                 injected = True
                 rig.drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)  # 手拨到 60 RPM
 
@@ -551,9 +626,9 @@ class HoldTest(unittest.TestCase):
         rig = make_runner(_HighIqDrive())
         injected = False
 
-        def inject(kind: str, payload: dict) -> None:
+        def inject(event) -> None:
             nonlocal injected
-            if kind == "sample" and not injected:
+            if isinstance(event, SampleTaken) and not injected:
                 injected = True
                 rig.drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)
 
@@ -581,9 +656,9 @@ class HoldTest(unittest.TestCase):
         rig = make_runner(_HighIqDrive())
         injected = False
 
-        def inject(kind: str, payload: dict) -> None:
+        def inject(event) -> None:
             nonlocal injected
-            if kind == "sample" and not injected:
+            if isinstance(event, SampleTaken) and not injected:
                 injected = True
                 rig.drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)
 
@@ -629,9 +704,9 @@ class HoldTest(unittest.TestCase):
         rig = make_runner()
         fired = False
 
-        def interrupt(kind: str, payload: dict) -> None:
+        def interrupt(event) -> None:
             nonlocal fired
-            if kind == "sample" and not fired:
+            if isinstance(event, SampleTaken) and not fired:
                 fired = True
                 raise KeyboardInterrupt
 
@@ -771,16 +846,16 @@ class FloatTest(unittest.TestCase):
         phase = 0
         states: list[str] = []
 
-        def scripted(kind: str, payload: dict) -> None:
+        def scripted(event) -> None:
             nonlocal phase
-            if kind == "float_state":
-                states.append(payload["state"])
-                if payload["state"] == "decay":
+            if isinstance(event, FloatStateChanged):
+                states.append(event.state)
+                if event.state == "decay":
                     phase = 3
                 return
-            if kind != "sample":
+            if not isinstance(event, SampleTaken):
                 return
-            t = payload["sample"].t
+            t = event.sample.t
             if phase == 0 and t >= 0.05:
                 phase = 1
                 rig.drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)  # 手拨到 60 RPM
@@ -821,9 +896,9 @@ class FloatTest(unittest.TestCase):
         rig = make_runner()
         fired = False
 
-        def interrupt(kind: str, payload: dict) -> None:
+        def interrupt(event) -> None:
             nonlocal fired
-            if kind == "sample" and not fired:
+            if isinstance(event, SampleTaken) and not fired:
                 fired = True
                 raise KeyboardInterrupt
 

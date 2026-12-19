@@ -72,6 +72,10 @@ class ModelParams:
     def torque_lsb_nm(self) -> float:
         return 2.0 * self.torque_full_scale_nm / 4095.0
 
+    def torque_nm_from_raw(self, torque_int: int) -> float:
+        """把 12 位力矩码换算为 N·m(唯一换算公式)."""
+        return int(torque_int) * self.torque_lsb_nm - self.torque_full_scale_nm
+
 
 @dataclass
 class Feedback:
@@ -211,6 +215,8 @@ IND_OUTPUT_RPM = 0x14     # 输出轴转速, RPM, float32
 CONF_INT = CONFIG_INT
 CONF_FLOAT = CONFIG_FLOAT
 CONF_POLE_PAIRS = 0x00
+CONF_RATED_CURRENT = 0x01
+CONF_MAX_MOTOR_RPM = 0x02
 CONF_GEAR_RATIO = 0x11
 CONF_DRIVE_ID = 0x12
 CONF_HOST_ID = 0x13
@@ -218,6 +224,11 @@ CONF_ZERO_POS = 0x14
 CONF_BITRATE = 0x18
 CONF_PROTOCOL = 0x1C
 CONF_TORQUE_CONSTANT = 0x03   # ConfType = 0x01
+
+
+def config_key(conf_type: int, conf_id: int) -> str:
+    """配置项在 Reading / JSON 中的稳定键名."""
+    return f"config.{int(conf_type):02X}.{int(conf_id):02X}"
 
 # --- 表 9 异常码 -------------------------------------------------------------
 FAULT_BITS: tuple[tuple[int, str], ...] = (

@@ -12,6 +12,7 @@ from . import frames
 from .clock import Clock, SystemClock
 from .defaults import DEFAULT_DRIVE_ID, DEFAULT_RETRIES, DEFAULT_TIMEOUT_S
 from .errors import ConfigError, NoReplyError, ProtocolError, ResponseError
+from .machine import MACHINE_CONFIG_ITEMS, MachineParams
 from .models import (
     CONFIG_FLOAT,
     CONFIG_SPECS,
@@ -20,6 +21,7 @@ from .models import (
     PARAM_SPECS,
     SAFETY_CONFIG_IDS,
     ModelParams,
+    config_key,
     config_position_to_rad,
     config_spec,
     describe_fault,
@@ -58,6 +60,7 @@ class Reading:
     exchange: Exchange
     note: str = ""
     fmt: str = ""  # "hex8" / "hex2" / ""
+    config: tuple[int, int] | None = None
     error: str = ""
 
     @property
@@ -98,6 +101,8 @@ class GimClient:
         self.timeout_s = float(timeout_s)
         self.retries = max(0, int(retries))
         self.model = model
+        self.machine: MachineParams | None = None
+        self._machine_loaded = False
         self.clock = clock if clock is not None else SystemClock()
         self._transport = transport
 
@@ -147,13 +152,13 @@ class GimClient:
         )
 
     @staticmethod
-    def _check(frame: bytes, cmd: int) -> None:
-        res = frames.res_code(frame)
-        if res != 0:
+    def _check(reply: frames.DecodedReply) -> None:
+        if reply.res_code != 0:
             raise ResponseError(
-                f"0x{cmd:02X} 应答失败: {frames.describe_res(res)}(RES=0x{res:02X})",
-                res,
-                frame,
+                f"0x{reply.command:02X} 应答失败: "
+                f"{frames.describe_res(reply.res_code)}(RES=0x{reply.res_code:02X})",
+                reply.res_code,
+                reply.frame,
             )
 
     def _ack(self, request: bytes, label: str, expect: tuple[int, ...] | None = None) -> Ack:
@@ -161,70 +166,121 @@ class GimClient:
         cmd = request[0]
         ex = self._exchange(request, label, expect or frames.response_commands(cmd))
         assert ex.reply is not None
-        return Ack(cmd, frames.res_code(ex.reply), ex)
+        reply = frames.decode_reply(cmd, ex.reply)
+        return Ack(cmd, reply.res_code, ex)
+
+    @property
+    def effective_model(self) -> ModelParams | None:
+        if self.model is not None:
+            return self.model
+        return None if self.machine is None else self.machine.model
 
     def _control(self, request: bytes, label: str) -> frames.Feedback:
         cmd = request[0]
-        ex = self._exchange(request, label, (cmd,))
+        ex = self._exchange(request, label, frames.response_commands(cmd))
         assert ex.reply is not None
-        self._check(ex.reply, cmd)
-        return frames.decode_feedback(ex.reply, self.model)
+        reply = frames.decode_reply(cmd, ex.reply, model=self.effective_model)
+        self._check(reply)
+        return reply.value  # type: ignore[return-value]
 
     # --- 只读查询 ---------------------------------------------------------
     def read_version(self) -> Reading:
         request = frames.encode_get_version()
-        ex = self._exchange(request, "获取版本", (frames.CMD_VERSION,))
-        self._check(ex.reply, frames.CMD_VERSION)
-        value = frames.decode_version_reply(ex.reply)
+        ex = self._exchange(request, "获取版本", frames.response_commands(frames.CMD_VERSION))
+        assert ex.reply is not None
+        reply = frames.decode_reply(frames.CMD_VERSION, ex.reply)
+        self._check(reply)
         return Reading(
-            "version", "固件版本", value, "", ex,
+            "version", "固件版本", reply.value, "", ex,
             "版本号编码手册未定义, 仅按 32 位无符号整数呈现", "hex8",
         )
 
     def read_fault(self) -> Reading:
         """`B2` 获取异常."""
-        ex = self._exchange(frames.encode_get_fault(), "获取异常", (frames.CMD_FAULT,))
-        self._check(ex.reply, frames.CMD_FAULT)
-        value = frames.decode_fault_reply(ex.reply)
-        return Reading("fault", "异常状态", value, "", ex, describe_fault(value), "hex2")
+        request = frames.encode_get_fault()
+        ex = self._exchange(request, "获取异常", frames.response_commands(frames.CMD_FAULT))
+        assert ex.reply is not None
+        reply = frames.decode_reply(frames.CMD_FAULT, ex.reply)
+        self._check(reply)
+        return Reading(
+            "fault", "异常状态", reply.value, "", ex, describe_fault(reply.value), "hex2"
+        )
 
     def read_config(self, conf_type: int, conf_id: int) -> Reading:
         spec = config_spec(conf_type, conf_id)
         name = spec.name if spec else f"配置项 {conf_type:02X}/{conf_id:02X}"
-        key = f"config.{conf_type:02X}.{conf_id:02X}"
+        key = config_key(conf_type, conf_id)
         unit = spec.unit if spec else ""
         request = frames.encode_read_config(conf_type, conf_id)
-        ex = self._exchange(request, f"获取配置项 {name}", (frames.CMD_READ_CONFIG,))
-        self._check(ex.reply, frames.CMD_READ_CONFIG)
+        ex = self._exchange(request, f"获取配置项 {name}", frames.response_commands(frames.CMD_READ_CONFIG))
+        assert ex.reply is not None
+        reply = frames.decode_reply(
+            frames.CMD_READ_CONFIG, ex.reply, conf_type=conf_type, conf_id=conf_id
+        )
+        self._check(reply)
+        value = reply.value
 
-        value = frames.decode_config_value(ex.reply, conf_type)
         notes = [spec.note] if spec and spec.note else []
         if spec is not None and spec.position_16bit:
             raw16 = int(value) & 0xFFFF
             notes.append(
                 f"16 位原值 {raw16}, 按全周映射 = {config_position_to_rad(value):.4f} rad"
             )
-        return Reading(key, name, value, unit, ex, " ; ".join(notes))
+        return Reading(
+            key, name, value, unit, ex, " ; ".join(notes), config=(conf_type, conf_id)
+        )
 
     def read_param(self, para_id: int) -> Reading:
         spec = param_spec(para_id)
         name = spec.name if spec else f"参数项 0x{para_id:02X}"
         request = frames.encode_read_param(para_id)
-        ex = self._exchange(request, f"获取参数项 {name}", (frames.CMD_READ_PARAM,))
-        self._check(ex.reply, frames.CMD_READ_PARAM)
-        value = frames.decode_param_value(ex.reply)
-        return Reading(f"param.{para_id:02X}", name, value, "", ex, "32 位无符号整数")
+        ex = self._exchange(request, f"获取参数项 {name}", frames.response_commands(frames.CMD_READ_PARAM))
+        assert ex.reply is not None
+        reply = frames.decode_reply(frames.CMD_READ_PARAM, ex.reply, para_id=para_id)
+        self._check(reply)
+        return Reading(f"param.{para_id:02X}", name, reply.value, "", ex, "32 位无符号整数")
 
     def read_indicator(self, ind_id: int) -> Reading:
         spec = indicator_spec(ind_id)
         name = spec.name if spec else f"指标项 0x{ind_id:02X}"
         unit = spec.unit if spec else ""
         request = frames.encode_read_indicator(ind_id)
-        ex = self._exchange(request, f"获取指标项 {name}", (frames.CMD_INDICATOR,))
-        self._check(ex.reply, frames.CMD_INDICATOR)
-        value = frames.decode_indicator_value(ex.reply, ind_id)
+        ex = self._exchange(request, f"获取指标项 {name}", frames.response_commands(frames.CMD_INDICATOR))
+        assert ex.reply is not None
+        reply = frames.decode_reply(frames.CMD_INDICATOR, ex.reply, ind_id=ind_id)
+        self._check(reply)
         note = spec.note if spec else ""
-        return Reading(f"ind.{ind_id:02X}", name, value, unit, ex, note)
+        return Reading(f"ind.{ind_id:02X}", name, reply.value, unit, ex, note)
+
+    # --- 机型参数 ---------------------------------------------------------
+    def read_machine_params(self) -> MachineParams | None:
+        """读取一次机型配置并推导 ModelParams 与指令上限."""
+        values: dict[tuple[int, int], object] = {}
+        for conf_type, conf_id in MACHINE_CONFIG_ITEMS:
+            try:
+                reading = self.read_config(conf_type, conf_id)
+            except ProtocolError:
+                continue
+            if reading.ok and reading.value is not None:
+                values[(conf_type, conf_id)] = reading.value
+        return MachineParams.from_config_values(values)
+
+    def machine_params(self, *, refresh: bool = False) -> MachineParams | None:
+        """惰性读取并缓存机型参数, 运动与 CLI 共用同一份对象."""
+        if refresh or not self._machine_loaded:
+            machine = self.read_machine_params()
+            if machine is not None and self.model is not None:
+                machine = MachineParams(
+                    self.model, machine.rated_current_a, machine.max_motor_rpm
+                )
+            self.machine = machine
+            self._machine_loaded = True
+        return self.machine
+
+    def attach_machine_params(self, machine: MachineParams | None) -> None:
+        """注入已从其它读数推导好的机型参数, 避免重复读配置."""
+        self.machine = machine
+        self._machine_loaded = True
 
     def indicator(self, ind_id: int) -> float | None:
         """只取数值的便捷读法(运动监视用); 失败返回 None."""
@@ -276,9 +332,11 @@ class GimClient:
     def _safe_config(self, conf_type: int, conf_id: int) -> Reading:
         spec = config_spec(conf_type, conf_id)
         name = spec.name if spec else f"配置项 {conf_type:02X}/{conf_id:02X}"
-        return self._safe(
-            f"config.{conf_type:02X}.{conf_id:02X}", name, self.read_config, conf_type, conf_id
+        reading = self._safe(
+            config_key(conf_type, conf_id), name, self.read_config, conf_type, conf_id
         )
+        reading.config = (conf_type, conf_id)
+        return reading
 
     def _safe(self, key: str, name: str, fn, *args) -> Reading:
         try:
@@ -335,4 +393,8 @@ class GimClient:
     def send_raw(self, frame: bytes) -> Exchange:
         """发送任意 8 字节帧, 按首字节等待应答."""
         frame = frames.check_frame(frame)
-        return self._exchange(frame, "raw", frames.response_commands(frame[0]))
+        try:
+            expect = frames.response_commands(frame[0])
+        except ProtocolError:
+            expect = (frame[0],)
+        return self._exchange(frame, "raw", expect)

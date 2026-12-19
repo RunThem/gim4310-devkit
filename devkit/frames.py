@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass
+from typing import Callable
 
 from .errors import ConfigError, ProtocolError
 from .models import (
@@ -17,7 +19,6 @@ from .models import (
     POSITION_SPAN_RAD,
     SPEED_MIN_RAD_S,
     SPEED_SPAN_RAD_S,
-    TORQUE_SCALE_NM_PER_UNIT,
     Feedback,
     ModelParams,
 )
@@ -48,33 +49,6 @@ CMD_INDICATOR = 0xB4
 CMD_CALIBRATE = 0xB5
 CMD_UPGRADE = 0xC1
 
-# 应答中 RES 字节的位置--各命令不同, 取错位置会把载荷当响应码
-RES_INDEX: dict[int, int] = {
-    CMD_RESET_CONFIG: 1,
-    CMD_REFRESH_CONFIG: 1,
-    CMD_WRITE_CONFIG: 3,
-    CMD_READ_CONFIG: 3,
-    CMD_START: 1,
-    CMD_STOP: 1,
-    CMD_TORQUE: 1,
-    CMD_SPEED: 1,
-    CMD_POSITION: 1,
-    CMD_ABORT: 1,
-    CMD_WRITE_PARAM: 2,
-    CMD_READ_PARAM: 2,
-    CMD_VERSION: 1,
-    CMD_FAULT: 1,
-    CMD_CLEAR_FAULT: 1,
-    CMD_INDICATOR: 2,
-    CMD_CALIBRATE: 2,
-    CMD_UPGRADE: 1,
-}
-
-# [GIM §3.2.18] 电驱应答首字节印为 0xB4, 与获取指标项冲突, 两值都容忍
-RESPONSE_ALIASES: dict[int, tuple[int, ...]] = {
-    CMD_CALIBRATE: (CMD_CALIBRATE, CMD_INDICATOR),
-}
-
 RESPONSE_CODES: dict[int, str] = {
     0x00: "成功",
     0x01: "失败",
@@ -90,11 +64,6 @@ RESPONSE_CODES: dict[int, str] = {
 
 def describe_res(code: int) -> str:
     return RESPONSE_CODES.get(int(code), f"未定义响应码 0x{int(code):02X}")
-
-
-def response_commands(cmd: int) -> tuple[int, ...]:
-    """某请求命令可接受的应答首字节集合."""
-    return RESPONSE_ALIASES.get(int(cmd), (int(cmd),))
 
 
 # --- 帧构造工具 --------------------------------------------------------------
@@ -256,23 +225,53 @@ def encode_upgrade_mode() -> bytes:
     return make_frame(CMD_UPGRADE, 0, 0, 0, 0, 0, 0, 0)
 
 
-# --- 应答解码 ----------------------------------------------------------------
-def res_code(frame: bytes) -> int:
-    """取应答帧中的 RES 字节(位置随命令而异)."""
-    data = check_frame(frame)
-    index = RES_INDEX.get(data[0], 1)
-    return data[index]
+# --- 应答契约与解码 ----------------------------------------------------------
+@dataclass(frozen=True)
+class ReplyContext:
+    """解码某条应答时需要的请求参数上下文."""
+
+    conf_type: int | None = None
+    conf_id: int | None = None
+    para_id: int | None = None
+    ind_id: int | None = None
+    model: ModelParams | None = None
+    res_code: int = 0
 
 
-def decode_version_reply(frame: bytes) -> int:
+ReplyDecoder = Callable[[bytes, ReplyContext], object]
+
+
+@dataclass(frozen=True)
+class ReplySpec:
+    """一条命令的完整应答契约: 可接受首字节, RES 位置与载荷解码器."""
+
+    command: int
+    headers: tuple[int, ...]
+    res_index: int
+    decode: ReplyDecoder | None = None
+
+
+@dataclass(frozen=True)
+class DecodedReply:
+    """按命令契约校验并解码后的应答."""
+
+    command: int
+    header: int
+    res_code: int
+    frame: bytes
+    value: object = None
+
+
+def _decode_ack(data: bytes, ctx: ReplyContext) -> None:
+    return None
+
+
+def _decode_version(data: bytes, ctx: ReplyContext) -> int:
     """BYTE4..BYTE7 为 32 位无符号版本号 [GIM §3.2.14]."""
-    data = check_frame(frame)
-    if data[0] != CMD_VERSION:
-        raise ProtocolError(f"期望 0xB1 应答, 实际首字节 0x{data[0]:02X}")
     return struct.unpack("<I", data[4:8])[0]
 
 
-def decode_fault_reply(frame: bytes) -> int:
+def _decode_fault(data: bytes, ctx: ReplyContext) -> int:
     """BYTE2 为 FaultNo [GIM §3.2.15].
 
     实测(2026-12-06): 该应答**只有前 3 字节有效**, BYTE4..7 是上一条应答残留的
@@ -280,43 +279,50 @@ def decode_fault_reply(frame: bytes) -> int:
     中, B2 的尾 4 字节每次都逐字节等于前帧的尾 4 字节. 故此处只取 BYTE2,
     **不得**把尾 4 字节当数据解析.
     """
-    data = check_frame(frame)
-    if data[0] != CMD_FAULT:
-        raise ProtocolError(f"期望 0xB2 应答, 实际首字节 0x{data[0]:02X}")
     return data[2]
 
 
-def decode_config_value(frame: bytes, conf_type: int) -> int | float:
+def _decode_config(data: bytes, ctx: ReplyContext) -> int | float:
     """取配置项值: ConfType=0x00 → int32, 0x01 → float32 [GIM §3.2.3/3.2.4]."""
-    data = check_frame(frame)
+    if ctx.conf_type is None:
+        raise ProtocolError("配置项应答解码需要 ConfType")
+    if data[1] != int(ctx.conf_type) & 0xFF:
+        raise ProtocolError(
+            f"配置项应答 ConfType 回显不符: 请求 0x{int(ctx.conf_type):02X}, 应答 0x{data[1]:02X}"
+        )
+    if ctx.conf_id is not None and data[2] != int(ctx.conf_id) & 0xFF:
+        raise ProtocolError(
+            f"配置项应答 ConfID 回显不符: 请求 0x{int(ctx.conf_id):02X}, 应答 0x{data[2]:02X}"
+        )
     payload = data[4:8]
-    if conf_type == CONFIG_FLOAT:
+    if ctx.conf_type == CONFIG_FLOAT:
         return struct.unpack("<f", payload)[0]
     return struct.unpack("<i", payload)[0]
 
 
-def decode_param_value(frame: bytes) -> int:
+def _decode_param(data: bytes, ctx: ReplyContext) -> int:
     """参数项为 32 位无符号整数 [GIM §3.2.12]."""
-    return struct.unpack("<I", check_frame(frame)[4:8])[0]
+    if ctx.para_id is not None and data[1] != int(ctx.para_id) & 0xFF:
+        raise ProtocolError(
+            f"参数应答回显不符: 请求 0x{int(ctx.para_id):02X}, 应答 0x{data[1]:02X}"
+        )
+    return struct.unpack("<I", data[4:8])[0]
 
 
-def decode_indicator_value(frame: bytes, ind_id: int | None = None) -> float:
+def _decode_indicator(data: bytes, ctx: ReplyContext) -> float:
     """指标项为 IEEE 单精度浮点 [GIM §3.2.17].
 
     应答 BYTE1 回显 IndID. 给出 `ind_id` 时校验回显, 避免把迟到的上一条指标
     应答当成本条解析(超时后电驱可能补发上一条应答).
     """
-    data = check_frame(frame)
-    if data[0] != CMD_INDICATOR:
-        raise ProtocolError(f"期望 0xB4 应答, 实际首字节 0x{data[0]:02X}")
-    if ind_id is not None and data[1] != int(ind_id) & 0xFF:
+    if ctx.ind_id is not None and data[1] != int(ctx.ind_id) & 0xFF:
         raise ProtocolError(
-            f"指标应答回显不符: 请求 0x{int(ind_id):02X}, 应答 0x{data[1]:02X}"
+            f"指标应答回显不符: 请求 0x{int(ctx.ind_id):02X}, 应答 0x{data[1]:02X}"
         )
     return struct.unpack("<f", data[4:8])[0]
 
 
-def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
+def _decode_feedback(data: bytes, ctx: ReplyContext) -> Feedback:
     """解包 0x93/0x94/0x95 应答: RES, Temp, Pos0, Pos1, ST0, ST1, ST2.
 
     位域拼装(速度/力矩见 [GIM §3.2.7]; 位置按实机):
@@ -329,11 +335,6 @@ def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
     按手册公式则分别相差 11.97 rad 与 0.78 rad.
     速度与力矩位域按手册公式与指标 `0x14` 一致(运动中 18.04 对 18.28 RPM), 高低位对调则不符.
     """
-    data = check_frame(frame)
-    if data[0] not in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):
-        raise ProtocolError(f"0x{data[0]:02X} 不是控制帧应答, 无法按反馈解包")
-
-    res = data[1]
     temp_c = data[2]
     pos_int = (data[4] << 8) | data[3]
     st0, st1, st2 = data[5], data[6], data[7]
@@ -345,16 +346,19 @@ def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
 
     torque_nm: float | None = None
     note = ""
-    if model is None:
+    if ctx.model is None:
         note = "未提供减速比/转矩常数, 力矩码值不换算为 N·m(AGENTS §2.3-4)"
     else:
-        full_scale = TORQUE_SCALE_NM_PER_UNIT * model.torque_constant_nm_per_a * model.gear_ratio
-        torque_nm = torque_int * (2.0 * full_scale) / 4095.0 - full_scale
-        note = f"力矩量程 A = 225×Kt×GR = {full_scale:.3f} N·m, LSB = {2 * full_scale / 4095:.4f} N·m"
+        full_scale = ctx.model.torque_full_scale_nm
+        torque_nm = ctx.model.torque_nm_from_raw(torque_int)
+        note = (
+            f"力矩量程 A = 225×Kt×GR = {full_scale:.3f} N·m, "
+            f"LSB = {ctx.model.torque_lsb_nm:.4f} N·m"
+        )
 
     return Feedback(
         command=data[0],
-        res_code=res,
+        res_code=ctx.res_code,
         temp_c=temp_c,
         pos_int=pos_int,
         pos_rad=pos_rad,
@@ -364,3 +368,124 @@ def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
         torque_nm=torque_nm,
         note=note,
     )
+
+
+#: 每条命令唯一的应答契约. 新增命令只改这一张表.
+REPLY_SPECS: dict[int, ReplySpec] = {
+    CMD_RESET_CONFIG: ReplySpec(CMD_RESET_CONFIG, (CMD_RESET_CONFIG,), 1, _decode_ack),
+    CMD_REFRESH_CONFIG: ReplySpec(CMD_REFRESH_CONFIG, (CMD_REFRESH_CONFIG,), 1, _decode_ack),
+    CMD_WRITE_CONFIG: ReplySpec(CMD_WRITE_CONFIG, (CMD_WRITE_CONFIG,), 3, _decode_ack),
+    CMD_READ_CONFIG: ReplySpec(CMD_READ_CONFIG, (CMD_READ_CONFIG,), 3, _decode_config),
+    CMD_START: ReplySpec(CMD_START, (CMD_START,), 1, _decode_ack),
+    CMD_STOP: ReplySpec(CMD_STOP, (CMD_STOP,), 1, _decode_ack),
+    CMD_TORQUE: ReplySpec(CMD_TORQUE, (CMD_TORQUE,), 1, _decode_feedback),
+    CMD_SPEED: ReplySpec(CMD_SPEED, (CMD_SPEED,), 1, _decode_feedback),
+    CMD_POSITION: ReplySpec(CMD_POSITION, (CMD_POSITION,), 1, _decode_feedback),
+    CMD_ABORT: ReplySpec(CMD_ABORT, (CMD_ABORT,), 1, _decode_ack),
+    CMD_WRITE_PARAM: ReplySpec(CMD_WRITE_PARAM, (CMD_WRITE_PARAM,), 2, _decode_ack),
+    CMD_READ_PARAM: ReplySpec(CMD_READ_PARAM, (CMD_READ_PARAM,), 2, _decode_param),
+    CMD_VERSION: ReplySpec(CMD_VERSION, (CMD_VERSION,), 1, _decode_version),
+    CMD_FAULT: ReplySpec(CMD_FAULT, (CMD_FAULT,), 1, _decode_fault),
+    CMD_CLEAR_FAULT: ReplySpec(CMD_CLEAR_FAULT, (CMD_CLEAR_FAULT,), 1, _decode_ack),
+    # [GIM §3.2.18] 电驱应答首字节印为 0xB4, 与获取指标项冲突, 两值都容忍
+    CMD_CALIBRATE: ReplySpec(CMD_CALIBRATE, (CMD_CALIBRATE, CMD_INDICATOR), 2, _decode_ack),
+    CMD_INDICATOR: ReplySpec(CMD_INDICATOR, (CMD_INDICATOR,), 2, _decode_indicator),
+    CMD_UPGRADE: ReplySpec(CMD_UPGRADE, (CMD_UPGRADE,), 1, _decode_ack),
+}
+
+
+def reply_spec(cmd: int) -> ReplySpec:
+    """取某请求命令的应答契约; 未登记的命令显式报错."""
+    spec = REPLY_SPECS.get(int(cmd))
+    if spec is None:
+        raise ProtocolError(f"命令 0x{int(cmd):02X} 没有应答契约")
+    return spec
+
+
+def response_commands(cmd: int) -> tuple[int, ...]:
+    """某请求命令可接受的应答首字节集合."""
+    return reply_spec(cmd).headers
+
+
+def res_code(frame: bytes, cmd: int | None = None) -> int:
+    """取应答帧中的 RES 字节; 拒绝未登记首字节与歧义契约."""
+    data = check_frame(frame)
+    if cmd is not None:
+        spec = reply_spec(cmd)
+        if data[0] not in spec.headers:
+            accepted = "/".join(f"0x{header:02X}" for header in spec.headers)
+            raise ProtocolError(
+                f"期望 0x{spec.command:02X} 应答({accepted}), 实际首字节 0x{data[0]:02X}"
+            )
+        return data[spec.res_index]
+    matches = [spec for spec in REPLY_SPECS.values() if data[0] in spec.headers]
+    if not matches:
+        raise ProtocolError(f"应答首字节 0x{data[0]:02X} 不在任何命令的应答契约中")
+    indices = {spec.res_index for spec in matches}
+    if len(indices) != 1:
+        raise ProtocolError(f"应答首字节 0x{data[0]:02X} 对应多个契约, 需指定请求命令")
+    return data[indices.pop()]
+
+
+def decode_reply(
+    cmd: int,
+    frame: bytes,
+    *,
+    conf_type: int | None = None,
+    conf_id: int | None = None,
+    para_id: int | None = None,
+    ind_id: int | None = None,
+    model: ModelParams | None = None,
+) -> DecodedReply:
+    """单一应答解码入口: 查契约, 校验首字节, 按契约解码载荷."""
+    spec = reply_spec(cmd)
+    data = check_frame(frame)
+    if data[0] not in spec.headers:
+        accepted = "/".join(f"0x{header:02X}" for header in spec.headers)
+        raise ProtocolError(
+            f"期望 0x{spec.command:02X} 应答({accepted}), 实际首字节 0x{data[0]:02X}"
+        )
+    res = data[spec.res_index]
+    ctx = ReplyContext(
+        conf_type=conf_type,
+        conf_id=conf_id,
+        para_id=para_id,
+        ind_id=ind_id,
+        model=model,
+        res_code=res,
+    )
+    value = None if spec.decode is None else spec.decode(data, ctx)
+    return DecodedReply(spec.command, data[0], res, data, value)
+
+
+def decode_version_reply(frame: bytes) -> int:
+    """按 0xB1 契约解码版本号."""
+    return decode_reply(CMD_VERSION, frame).value  # type: ignore[return-value]
+
+
+def decode_fault_reply(frame: bytes) -> int:
+    """按 0xB2 契约解码异常码."""
+    return decode_reply(CMD_FAULT, frame).value  # type: ignore[return-value]
+
+
+def decode_config_value(frame: bytes, conf_type: int) -> int | float:
+    """按 0x84 契约解码配置项值."""
+    return decode_reply(CMD_READ_CONFIG, frame, conf_type=conf_type).value  # type: ignore[return-value]
+
+
+def decode_param_value(frame: bytes) -> int:
+    """按 0xA2 契约解码参数项值."""
+    return decode_reply(CMD_READ_PARAM, frame).value  # type: ignore[return-value]
+
+
+def decode_indicator_value(frame: bytes, ind_id: int | None = None) -> float:
+    """按 0xB4 契约解码指标项值."""
+    return decode_reply(CMD_INDICATOR, frame, ind_id=ind_id).value  # type: ignore[return-value]
+
+
+def decode_feedback(frame: bytes, model: ModelParams | None = None) -> Feedback:
+    """按 0x93/0x94/0x95 契约解码控制反馈."""
+    data = check_frame(frame)
+    if data[0] not in (CMD_TORQUE, CMD_SPEED, CMD_POSITION):
+        raise ProtocolError(f"0x{data[0]:02X} 不是控制帧应答, 无法按反馈解包")
+    return decode_reply(data[0], data, model=model).value  # type: ignore[return-value]

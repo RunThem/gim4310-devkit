@@ -29,6 +29,7 @@ from .common import (
     finite,
     optional_duration_ms,
 )
+from .events import FloatModeStarted, FloatStateChanged, Interrupt, Neutralize
 
 #: 零重力漂浮模式: 待机/手拨时 0x93 保持 0 N·m, 松手后主动缓降的默认斜率与控制频率
 DEFAULT_FLOAT_DECAY_RPM_S = 5.0
@@ -373,7 +374,7 @@ class FloatMode(MotionMode):
         rt.send_command("speed", 0.0, ENABLE_HOLD_MS)
         neutral = rt.send_command("torque", 0.0, ENABLE_HOLD_MS)
         report.res_neutral = neutral.res_code
-        rt.emit("neutralize", res=report.res_neutral, mode="torque")
+        rt.emit(Neutralize(res=report.res_neutral, mode="torque"))
 
     @classmethod
     def execute(cls, rt, plan: FloatPlan, report: FloatReport, window: RunWindow, t0: float) -> None:
@@ -381,10 +382,11 @@ class FloatMode(MotionMode):
         report.decay_rpm_s = plan.decay_rpm_s
         report.max_rpm = limit
         rt.emit(
-            "float_mode",
-            decay_rpm_s=plan.decay_rpm_s,
-            max_rpm=limit,
-            hz=1.0 / rt.period_s,
+            FloatModeStarted(
+                decay_rpm_s=plan.decay_rpm_s,
+                max_rpm=limit,
+                hz=1.0 / rt.period_s,
+            )
         )
 
         controller = FloatController()
@@ -398,7 +400,7 @@ class FloatMode(MotionMode):
             # controller 内部做 3 点中值滤波, 状态判断用滤波值, 记录保留原始转速.
             command_mode, target = controller.step(measured, dt, plan.decay_rpm_s, limit)
             if controller.state != prev_state:
-                rt.emit("float_state", state=controller.state, rpm=measured)
+                rt.emit(FloatStateChanged(state=controller.state, rpm=measured))
             feedback = send(command_mode, target)
             last_feedback = feedback
             sample = Sample(
@@ -435,24 +437,4 @@ class FloatMode(MotionMode):
 
     @classmethod
     def on_interrupt(cls, rt, report: FloatReport) -> None:
-        rt.emit("interrupt")
-
-    @classmethod
-    def format_event(cls, kind: str, payload: dict) -> str | None:
-        if kind == "float_mode":
-            limit = payload.get("max_rpm")
-            limit_text = "" if limit is None else f", 速度上限 {limit:.1f} RPM"
-            return (
-                f"  零重力漂浮模式: 待机 0x93 力矩 0, 检测到拨动后继续无力矩跟随; "
-                f"松手后按 {payload['decay_rpm_s']:g} RPM/s 主动缓降{limit_text}, Ctrl-C 退出"
-            )
-        if kind == "float_state":
-            mode_state = payload["state"]
-            text = {
-                "driven": "检测到拨动, 无力矩跟随",
-                "decay": "检测到外力消失, 开始主动缓降",
-                "free": "检测到手介入, 退回无力矩跟随",
-                "idle": "停到低速, 回到无力矩待机",
-            }.get(mode_state, mode_state)
-            return f"  零重力: {text} (rpm={payload['rpm']:+.2f})"
-        return None
+        rt.emit(Interrupt())

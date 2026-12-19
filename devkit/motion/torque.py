@@ -22,6 +22,7 @@ from .common import (
     check_seconds,
     finite,
 )
+from .events import Decel
 
 
 @dataclass(frozen=True)
@@ -154,11 +155,12 @@ class TorqueMode(MotionMode):
         report.decel_from_rpm = 0.0 if rpm is None else abs(rpm)
         report.decel_s = max(0.0, plan.ramp_s)
         rt.emit(
-            "decel",
-            mode="torque",
-            seconds=report.decel_s,
-            from_value=start_torque,
-            from_rpm=report.decel_from_rpm,
-            rate=0.0,
+            Decel(
+                mode="torque",
+                seconds=report.decel_s,
+                from_value=start_torque,
+                from_rpm=report.decel_from_rpm,
+                rate=0.0,
+            )
         )
         rt.release_torque(report, t0, start_torque, report.decel_s)

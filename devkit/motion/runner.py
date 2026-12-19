@@ -19,7 +19,16 @@ from .. import frames
 from ..client import GimClient
 from ..clock import Clock
 from ..errors import ConfigError, DevkitError, ResponseError
-from .base import Event, MotionMode, MotionPlan, MotionReport
+from .base import MotionMode, MotionPlan, MotionReport
+from .events import (
+    EaseDownAborted,
+    Enable,
+    EnableRetry,
+    ErrorOccurred,
+    Event,
+    MotionEvent,
+    PlanStarted,
+)
 from .runtime import MotionRuntime
 
 
@@ -54,9 +63,9 @@ class MotionRunner:
             emit=self.emit,
         )
 
-    def emit(self, kind: str, **payload: object) -> None:
+    def emit(self, event: MotionEvent) -> None:
         if self.on_event is not None:
-            self.on_event(kind, payload)
+            self.on_event(event)
 
     def run(self, plan: MotionPlan) -> MotionReport:
         mode = plan.mode
@@ -65,6 +74,8 @@ class MotionRunner:
         armed = False
         t0: float | None = None
         try:
+            self.emit(PlanStarted(describe=plan.describe))
+            rt.machine_params()
             report.fault_before = rt.fault_value()
             first = rt.sample(0.0)
             report.angle_start = first.angle_rad
@@ -78,7 +89,7 @@ class MotionRunner:
             mode.neutralize(rt, plan, report)
             armed = True
             report.res_start = self._start()
-            self.emit("enable", res=report.res_start)
+            self.emit(Enable(res=report.res_start))
             if report.res_start != 0:
                 raise ResponseError(
                     f"0x91 启动被拒绝: RES = 0x{report.res_start:02X}(已重试 {self.start_retries} 次)",
@@ -96,10 +107,10 @@ class MotionRunner:
                 self._ease_down(rt, mode, plan, report, t0)
             else:
                 report.error = "用户中断(Ctrl-C)"
-                self.emit("error", message=report.error)
+                self.emit(ErrorOccurred(message=report.error))
         except DevkitError as exc:
             report.error = f"{type(exc).__name__}: {exc}"
-            self.emit("error", message=report.error)
+            self.emit(ErrorOccurred(message=report.error))
             if not armed:
                 raise
         finally:
@@ -116,7 +127,7 @@ class MotionRunner:
         attempt = 0
         while res != 0 and attempt < self.start_retries:
             attempt += 1
-            self.emit("enable_retry", res=res, attempt=attempt, delay_s=self.restart_delay_s)
+            self.emit(EnableRetry(res=res, attempt=attempt, delay_s=self.restart_delay_s))
             self.clock.sleep(self.restart_delay_s)
             res = self.client.start().res_code
         return res
@@ -133,7 +144,7 @@ class MotionRunner:
         try:
             mode.stop(rt, plan, report, t0)
         except KeyboardInterrupt:
-            self.emit("ease_down_aborted")
+            self.emit(EaseDownAborted())
         except DevkitError as exc:
             report.error = f"{report.error} / 缓停止中断: {type(exc).__name__}: {exc}"
-            self.emit("error", message=report.error)
+            self.emit(ErrorOccurred(message=report.error))

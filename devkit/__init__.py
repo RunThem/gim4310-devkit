@@ -44,6 +44,7 @@ from .errors import (
     ResponseError,
     TransportError,
 )
+from .machine import MachineParams
 from .models import Feedback, ModelParams
 from .transport import CanFrame, CanTransport, Transport
 
@@ -61,6 +62,7 @@ __all__ = [
     "Ack",
     "Feedback",
     "ModelParams",
+    "MachineParams",
     "DEFAULT_DRIVE_ID",
     "DEFAULT_HOST_ID",
     "DEFAULT_BITRATE",

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from ..errors import ConfigError
 from .base import MotionMode, MotionPlan, MotionReport, RunWindow, Sample, TickResult
 from .common import RAD_S_TO_RPM, check_seconds, finite
+from .events import CommandSent
 
 #: 位置模式默认巡航转速与最短时长
 DEFAULT_CRUISE_RPM = 30.0
@@ -103,7 +104,7 @@ class MoveMode(MotionMode):
         duration_ms = int(round(duration_s * 1000))
         report.feedback = rt.position(window.target, duration_ms)
         report.res_command = report.feedback.res_code
-        rt.emit("command", feedback=report.feedback, t0=t0)
+        rt.emit(CommandSent(feedback=report.feedback, t0=t0))
 
         def step(ctx, send):
             return TickResult(rt.sample(ctx.now - t0))

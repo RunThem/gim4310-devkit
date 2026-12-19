@@ -29,6 +29,7 @@ from .common import (
     finite,
     optional_duration_ms,
 )
+from .events import HoldModeStarted, Interrupt
 
 #: 静止保持模式: 控制频率(Hz)与可选的软件外力上限判定电流(A);
 #: 0 表示不设软件上限, 始终目标速度 0, 保持力上限由电驱 0x01 电流上限决定
@@ -191,10 +192,11 @@ class HoldMode(MotionMode):
         report.max_rpm = limit
         report.limit_iq_a = plan.limit_iq_a
         rt.emit(
-            "hold_mode",
-            limit_iq_a=plan.limit_iq_a,
-            max_rpm=limit,
-            hz=1.0 / rt.period_s,
+            HoldModeStarted(
+                limit_iq_a=plan.limit_iq_a,
+                max_rpm=limit,
+                hz=1.0 / rt.period_s,
+            )
         )
 
         last_feedback = None
@@ -246,20 +248,4 @@ class HoldMode(MotionMode):
 
     @classmethod
     def on_interrupt(cls, rt, report: HoldReport) -> None:
-        rt.emit("interrupt")
-
-    @classmethod
-    def format_event(cls, kind: str, payload: dict) -> str | None:
-        if kind != "hold_mode":
-            return None
-        limit = payload.get("max_rpm")
-        limit_text = "" if limit is None else f", 速度上限 {limit:.1f} RPM"
-        force_limit = payload.get("limit_iq_a")
-        force_text = (
-            f"|Iq| 超过 {force_limit:g} A 才允许被拨动"
-            if force_limit else "受电驱 0x01 电流上限约束"
-        )
-        return (
-            f"  静止保持模式: 目标速度 0, {force_text}{limit_text}; "
-            "外力未超限时保持停止, Ctrl-C 退出"
-        )
+        rt.emit(Interrupt())

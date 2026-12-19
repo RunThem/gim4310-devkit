@@ -16,11 +16,11 @@ from typing import TYPE_CHECKING, Callable, ClassVar
 from .. import frames
 from ..models import Feedback
 from .common import ENABLE_HOLD_MS
+from .events import ErrorOccurred, Hold, Neutralize
 
 if TYPE_CHECKING:
     from .runtime import MotionRuntime
 
-Event = Callable[[str, dict], None]
 SubcommandAdder = Callable[..., argparse.ArgumentParser]
 
 
@@ -363,7 +363,7 @@ class MotionMode(ABC):
         command_mode, value = cls.idle_command()
         feedback = rt.send_command(command_mode, value, ENABLE_HOLD_MS)
         report.res_neutral = feedback.res_code
-        rt.emit("neutralize", res=report.res_neutral, mode=command_mode)
+        rt.emit(Neutralize(res=report.res_neutral, mode=command_mode))
 
     @classmethod
     def hold(cls, rt: MotionRuntime, plan: MotionPlan, report: MotionReport) -> None:
@@ -371,7 +371,7 @@ class MotionMode(ABC):
         command_mode, value = cls.idle_command()
         feedback = rt.send_command(command_mode, value, ENABLE_HOLD_MS)
         report.res_hold = feedback.res_code
-        rt.emit("hold", res=report.res_hold, mode=command_mode)
+        rt.emit(Hold(res=report.res_hold, mode=command_mode))
 
     @classmethod
     @abstractmethod
@@ -398,9 +398,4 @@ class MotionMode(ABC):
     @classmethod
     def on_interrupt(cls, rt: MotionRuntime, report: MotionReport) -> None:
         report.error = "用户中断(Ctrl-C)"
-        rt.emit("error", message=report.error)
-
-    # --- 展示: 本模式自己的实时事件 -------------------------------------------
-    @classmethod
-    def format_event(cls, kind: str, payload: dict) -> str | None:
-        return None
+        rt.emit(ErrorOccurred(message=report.error))

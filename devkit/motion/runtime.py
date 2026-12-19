@@ -36,8 +36,17 @@ from .common import (
     ramp_in_setpoint,
     smoothstep,
 )
+from .events import (
+    CommandSent,
+    Decel,
+    MotionEvent,
+    Ramp,
+    SampleTaken,
+    Settled,
+    Stopped,
+)
 
-_NOTIFY = Callable[..., None]
+_NOTIFY = Callable[[MotionEvent], None]
 
 
 class MotionRuntime:
@@ -58,8 +67,8 @@ class MotionRuntime:
         self.clock = clock
         self._emit = emit
 
-    def emit(self, kind: str, **payload: object) -> None:
-        self._emit(kind, **payload)
+    def emit(self, event: MotionEvent) -> None:
+        self._emit(event)
 
     def indicator(self, ind_id: int) -> float | None:
         return self.client.indicator(ind_id)
@@ -97,18 +106,17 @@ class MotionRuntime:
             measured = last_feedback.speed_rpm
         return 0.0 if measured is None else measured
 
-    def output_limit_rpm(self) -> float | None:
-        """按 `0x02` / `0x11` 推算输出轴转速上限; 读取失败返回 None."""
+    def machine_params(self):
+        """取客户端缓存的机型参数; 读取失败返回 None."""
         try:
-            max_motor_rpm = self.client.read_config(0x00, 0x02).value
-            ratio = self.client.read_config(0x00, 0x11).value
+            return self.client.machine_params()
         except DevkitError:
             return None
-        if not isinstance(max_motor_rpm, (int, float)) or not isinstance(ratio, (int, float)):
-            return None
-        if float(ratio) <= 0 or float(max_motor_rpm) <= 0:
-            return None
-        return float(max_motor_rpm) / float(ratio)
+
+    def output_limit_rpm(self) -> float | None:
+        """按 `0x02` / `0x11` 推算输出轴转速上限; 读取失败返回 None."""
+        machine = self.machine_params()
+        return None if machine is None else machine.output_limit_rpm
 
     def send_command(self, command_mode: str, value: float, duration_ms: int | None = None) -> frames.Feedback:
         duration = self.setpoint_ms if duration_ms is None else max(0, int(duration_ms))
@@ -152,7 +160,7 @@ class MotionRuntime:
             if first:
                 report.feedback = feedback
                 report.res_command = feedback.res_code
-                self.emit("command", feedback=feedback, t0=start_s)
+                self.emit(CommandSent(feedback=feedback, t0=start_s))
                 first = False
             return feedback
 
@@ -205,7 +213,7 @@ class MotionRuntime:
             value, phase = ramp_in_setpoint(target, ctx.elapsed, duration_s, applied_s)
             if phase != phase_prev:
                 phase_prev = phase
-                self.emit("ramp", phase=phase, target=target, seconds=applied_s)
+                self.emit(Ramp(phase=phase, target=target, seconds=applied_s))
             remaining_ms = max(1, int(round((deadline - ctx.now) * 1000.0)))
             send(command_mode, value, min(remaining_ms, self.setpoint_ms))
             sample = self.sample(self.clock.now() - t0)
@@ -217,7 +225,7 @@ class MotionRuntime:
 
     def record(self, report: MotionReport, sample: Sample) -> None:
         report.record(sample)
-        self.emit("sample", sample=sample)
+        self.emit(SampleTaken(sample=sample))
 
     def _ramp_to_zero(
         self,
@@ -252,7 +260,7 @@ class MotionRuntime:
         zero = self.send_command(command_mode, 0.0)
         report.last_command = 0.0
         report.res_zero = zero.res_code
-        self.emit("settle", feedback=zero)
+        self.emit(Settled(feedback=zero))
 
     def decelerate_speed(
         self,
@@ -269,12 +277,13 @@ class MotionRuntime:
         report.decel_from_rpm = abs(start_rpm)
         report.decel_s = decel_seconds(start_rpm, ramp_s, decel_rpm_s)
         self.emit(
-            "decel",
-            mode="speed",
-            seconds=report.decel_s,
-            from_value=start_rpm,
-            from_rpm=report.decel_from_rpm,
-            rate=decel_rpm_s,
+            Decel(
+                mode="speed",
+                seconds=report.decel_s,
+                from_value=start_rpm,
+                from_rpm=report.decel_from_rpm,
+                rate=decel_rpm_s,
+            )
         )
         self._ramp_to_zero(
             report,
@@ -356,4 +365,4 @@ class MotionRuntime:
             self.clock.sleep(STOP_GAP_S)
         report.rpm_after_stop = self.client.indicator(IND_OUTPUT_RPM)
         report.fault_after = self.fault_value()
-        self.emit("stop", stop_res=list(report.stop_res), fault_after=report.fault_after)
+        self.emit(Stopped(stop_res=tuple(report.stop_res), fault_after=report.fault_after))

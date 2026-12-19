@@ -1,0 +1,359 @@
+"""运动执行期的共享服务: 节拍循环, 采样, 控制帧下发与停止原语.
+
+各模式模块只通过这些原语读写电机与时钟, 不直接实现排程或重试逻辑.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from .. import frames
+from ..client import GimClient
+from ..clock import Clock
+from ..errors import DevkitError, ProtocolError
+from ..models import (
+    IND_BOARD_TEMP,
+    IND_IQ,
+    IND_MOTOR_TEMP,
+    IND_OUTPUT_ANGLE,
+    IND_OUTPUT_RPM,
+)
+from .base import (
+    DecelReport,
+    MotionReport,
+    Sample,
+    SendCommand,
+    TickContext,
+    TickResult,
+    TickStep,
+)
+from .common import (
+    SETTLE_MAX_S,
+    SETTLE_RPM,
+    STOP_ATTEMPTS,
+    STOP_GAP_S,
+    decel_seconds,
+    ramp_in_setpoint,
+    smoothstep,
+)
+
+_NOTIFY = Callable[..., None]
+
+
+class MotionRuntime:
+    """执行期共享服务: 时钟与节拍, 采样, 控制帧下发, 缓停与停止帧."""
+
+    def __init__(
+        self,
+        client: GimClient,
+        *,
+        period_s: float,
+        setpoint_ms: int,
+        clock: Clock,
+        emit: _NOTIFY,
+    ) -> None:
+        self.client = client
+        self.period_s = period_s
+        self.setpoint_ms = setpoint_ms
+        self.clock = clock
+        self._emit = emit
+
+    def emit(self, kind: str, **payload: object) -> None:
+        self._emit(kind, **payload)
+
+    def indicator(self, ind_id: int) -> float | None:
+        return self.client.indicator(ind_id)
+
+    def fault_value(self) -> int | None:
+        try:
+            value = self.client.read_fault().value
+        except ProtocolError:
+            return None
+        return None if value is None else int(value)
+
+    def sample(self, t: float) -> Sample:
+        temps = [
+            v for v in (self.indicator(IND_BOARD_TEMP), self.indicator(IND_MOTOR_TEMP))
+            if v is not None
+        ]
+        return Sample(
+            t,
+            self.indicator(IND_OUTPUT_RPM),
+            self.indicator(IND_OUTPUT_ANGLE),
+            max(temps) if temps else None,
+            self.indicator(IND_IQ),
+        )
+
+    def current_rpm(self) -> float | None:
+        try:
+            return self.client.indicator(IND_OUTPUT_RPM)
+        except DevkitError:
+            return None
+
+    def measured_rpm(self, last_feedback: frames.Feedback | None) -> float:
+        """读当前输出轴转速; 读不到时退回上一帧控制应答, 仍不可知则按 0."""
+        measured = self.current_rpm()
+        if measured is None and last_feedback is not None:
+            measured = last_feedback.speed_rpm
+        return 0.0 if measured is None else measured
+
+    def output_limit_rpm(self) -> float | None:
+        """按 `0x02` / `0x11` 推算输出轴转速上限; 读取失败返回 None."""
+        try:
+            max_motor_rpm = self.client.read_config(0x00, 0x02).value
+            ratio = self.client.read_config(0x00, 0x11).value
+        except DevkitError:
+            return None
+        if not isinstance(max_motor_rpm, (int, float)) or not isinstance(ratio, (int, float)):
+            return None
+        if float(ratio) <= 0 or float(max_motor_rpm) <= 0:
+            return None
+        return float(max_motor_rpm) / float(ratio)
+
+    def send_command(self, command_mode: str, value: float, duration_ms: int | None = None) -> frames.Feedback:
+        duration = self.setpoint_ms if duration_ms is None else max(0, int(duration_ms))
+        if command_mode == "torque":
+            return self.client.torque(value, duration)
+        return self.client.speed(value, duration)
+
+    def position(self, angle_rad: float, duration_ms: int) -> frames.Feedback:
+        return self.client.position(angle_rad, duration_ms)
+
+    def run_ticks(
+        self,
+        report: MotionReport,
+        *,
+        start_s: float,
+        deadline_s: float | None,
+        step: TickStep,
+        book_first: bool = True,
+        start_delay_s: float = 0.0,
+        include_deadline_tick: bool = False,
+        relative_schedule: bool = False,
+    ) -> None:
+        """统一的节拍循环: 排程, sleep, deadline, 发送记账与样本记录.
+
+        每拍回调只负责本模式的读取, 状态推进, 模式事件与采样构造; 控制帧通过循环传入的
+        `send` 下发. `book_first` 为 True 时把首拍应答记入报告并发出 command 事件;
+        停止段与位置监视不重复记账. `start_delay_s` 是首拍前的额外等待(用于 settle).
+        `include_deadline_tick` 为 True 时, sleep 跨过 deadline 仍执行该拍(位置监视
+        与 settle 需要边界采样). `relative_schedule` 为 True 时下一拍从本拍处理结束时
+        起算一个周期, 保持 settle 原先的固定等待语义.
+        """
+        first = book_first
+        next_t = start_s + start_delay_s
+        previous_t = next_t
+        index = 0
+
+        def send(command_mode: str, value: float, duration_ms: int | None = None) -> frames.Feedback:
+            nonlocal first
+            feedback = self.send_command(command_mode, value, duration_ms)
+            report.last_command = value
+            if first:
+                report.feedback = feedback
+                report.res_command = feedback.res_code
+                self.emit("command", feedback=feedback, t0=start_s)
+                first = False
+            return feedback
+
+        while True:
+            now = self.clock.now()
+            if deadline_s is not None and now >= deadline_s:
+                break
+            if next_t > now:
+                self.clock.sleep(next_t - now)
+                now = self.clock.now()
+                if (
+                    not include_deadline_tick
+                    and deadline_s is not None
+                    and now >= deadline_s
+                ):
+                    break
+            if not relative_schedule:
+                next_t += self.period_s
+            ctx = TickContext(
+                now=now,
+                elapsed=now - start_s,
+                dt=max(0.0, now - previous_t),
+                index=index,
+            )
+            previous_t = now
+            index += 1
+            result = step(ctx, send)
+            self.record(report, result.sample)
+            if relative_schedule:
+                next_t = self.clock.now() + self.period_s
+            if result.done:
+                break
+
+    def run_ramped(
+        self,
+        report: MotionReport,
+        *,
+        command_mode: str,
+        target: float,
+        duration_s: float,
+        applied_s: float,
+        t0: float,
+    ) -> None:
+        """速度/力矩模式运行段: 按斜坡下发目标, 每拍目标只写一个控制周期."""
+        deadline = t0 + duration_s
+        phase_prev = ""
+
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            nonlocal phase_prev
+            value, phase = ramp_in_setpoint(target, ctx.elapsed, duration_s, applied_s)
+            if phase != phase_prev:
+                phase_prev = phase
+                self.emit("ramp", phase=phase, target=target, seconds=applied_s)
+            remaining_ms = max(1, int(round((deadline - ctx.now) * 1000.0)))
+            send(command_mode, value, min(remaining_ms, self.setpoint_ms))
+            sample = self.sample(self.clock.now() - t0)
+            sample.command = value
+            sample.command_mode = command_mode
+            return TickResult(sample)
+
+        self.run_ticks(report, start_s=t0, deadline_s=deadline, step=step)
+
+    def record(self, report: MotionReport, sample: Sample) -> None:
+        report.record(sample)
+        self.emit("sample", sample=sample)
+
+    def _ramp_to_zero(
+        self,
+        report: MotionReport,
+        t0: float,
+        start_value: float,
+        seconds: float,
+        *,
+        command_mode: str,
+        first_duration_ms: int | None = None,
+    ) -> None:
+        """把控制指令按 S 形从起始值降到 0, 最后补一帧 0 并记账."""
+        start_value = float(start_value)
+        t_start = self.clock.now()
+
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            value = start_value * (1.0 - smoothstep(ctx.elapsed / seconds))
+            duration_ms = first_duration_ms if ctx.index == 0 else None
+            send(command_mode, value, duration_ms)
+            sample = self.sample(self.clock.now() - t0)
+            sample.command = value
+            sample.command_mode = command_mode
+            return TickResult(sample)
+
+        self.run_ticks(
+            report,
+            start_s=t_start,
+            deadline_s=t_start + seconds,
+            step=step,
+            book_first=False,
+        )
+        zero = self.send_command(command_mode, 0.0)
+        report.last_command = 0.0
+        report.res_zero = zero.res_code
+        self.emit("settle", feedback=zero)
+
+    def decelerate_speed(
+        self,
+        report: DecelReport,
+        t0: float,
+        start_rpm: float,
+        *,
+        ramp_s: float,
+        decel_rpm_s: float,
+        first_duration_ms: int | None = None,
+    ) -> None:
+        """把速度环目标从实际转速按 S 形降到 0; 转速越高耗时越长."""
+        start_rpm = float(start_rpm)
+        report.decel_from_rpm = abs(start_rpm)
+        report.decel_s = decel_seconds(start_rpm, ramp_s, decel_rpm_s)
+        self.emit(
+            "decel",
+            mode="speed",
+            seconds=report.decel_s,
+            from_value=start_rpm,
+            from_rpm=report.decel_from_rpm,
+            rate=decel_rpm_s,
+        )
+        self._ramp_to_zero(
+            report,
+            t0,
+            start_rpm,
+            report.decel_s,
+            command_mode="speed",
+            first_duration_ms=first_duration_ms,
+        )
+
+    def speed_stop(
+        self,
+        report: DecelReport,
+        t0: float,
+        start_rpm: float,
+        *,
+        ramp_s: float,
+        decel_rpm_s: float,
+        clamp_rpm: float | None = None,
+        first_duration_ms: int | None = None,
+    ) -> None:
+        """速度模式的完整停车: 可选钳制, 缓停到 0, 等轴停住."""
+        if clamp_rpm is not None:
+            limit = float(clamp_rpm)
+            start_rpm = max(-limit, min(limit, start_rpm))
+        self.decelerate_speed(
+            report,
+            t0,
+            start_rpm,
+            ramp_s=ramp_s,
+            decel_rpm_s=decel_rpm_s,
+            first_duration_ms=first_duration_ms,
+        )
+        self.settle(report, t0)
+
+    def release_torque(self, report: MotionReport, t0: float, start_torque: float, seconds: float) -> None:
+        """轴未转时只把力矩指令缓释放到 0."""
+        self._ramp_to_zero(report, t0, start_torque, seconds, command_mode="torque")
+
+    def settle(self, report: MotionReport, t0: float) -> None:
+        """速度模式缓降到 0 后, 等输出轴真正停住再交回 finally 发 0x92.
+
+        速度环跟随斜坡有滞后, 斜坡归零时轴可能还有几 RPM; 立刻断使能等于在残余
+        转速下撤掉力矩, 正是要规避的抽搐. 最多等 SETTLE_MAX_S, 读不到转速不等.
+        """
+        t_start = self.clock.now()
+        settle_until = t_start + SETTLE_MAX_S
+
+        def step(ctx: TickContext, send: SendCommand) -> TickResult:
+            send("speed", 0.0)
+            sample = self.sample(self.clock.now() - t0)
+            sample.command = 0.0
+            sample.command_mode = "speed"
+            done = sample.rpm is None or abs(sample.rpm) <= SETTLE_RPM
+            return TickResult(sample, done=done)
+
+        self.run_ticks(
+            report,
+            start_s=t_start,
+            deadline_s=settle_until,
+            step=step,
+            book_first=False,
+            start_delay_s=self.period_s,
+            include_deadline_tick=True,
+            relative_schedule=True,
+        )
+
+    def safe_stop(self, report: MotionReport) -> None:
+        """停止: 不抛异常, 结果记入报告. 实机只有 0x92 能停车."""
+        for _ in range(STOP_ATTEMPTS):
+            try:
+                res = self.client.stop().res_code
+            except (DevkitError, OSError) as exc:
+                res = -1
+                report.error = report.error or f"停止帧发送失败: {exc}"
+            report.stop_res.append(res)
+            if res == 0:
+                break
+            self.clock.sleep(STOP_GAP_S)
+        report.rpm_after_stop = self.client.indicator(IND_OUTPUT_RPM)
+        report.fault_after = self.fault_value()
+        self.emit("stop", stop_res=list(report.stop_res), fault_after=report.fault_after)

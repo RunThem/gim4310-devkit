@@ -581,7 +581,7 @@ class CliSmokeTest(unittest.TestCase):
 
     def test_hold_json_and_default_hz(self):
         args = build_parser().parse_args(["hold"])
-        self.assertEqual(args.hold_hz, 50.0)
+        self.assertEqual(args.hz, 50.0)
         self.assertEqual(args.limit_iq, 0.0)
         self.assertIsNone(args.seconds)
         code, out, _, _ = self._run(
@@ -591,7 +591,8 @@ class CliSmokeTest(unittest.TestCase):
         payload = json.loads(out)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["kind"], "hold")
-        self.assertIsNone(payload["decay_rpm_s"])
+        self.assertNotIn("decay_rpm_s", payload)
+        self.assertNotIn("ramp_s", payload)
         self.assertEqual(payload["limit_iq_a"], 0.0)
         self.assertAlmostEqual(payload["max_rpm"], 300.0 / 9.0, places=2)
         self.assertEqual(payload["res"]["start"], 0)
@@ -617,7 +618,7 @@ class CliSmokeTest(unittest.TestCase):
 
     def test_float_json_and_default_hz(self):
         args = build_parser().parse_args(["float"])
-        self.assertEqual(args.float_hz, 100.0)
+        self.assertEqual(args.hz, 100.0)
         self.assertIsNone(args.seconds)
         code, out, _, _ = self._run(
             ["float", "--sec", "0.12", "--ramp", "0.05", "--decel-rpm-s", "480", "--json"]

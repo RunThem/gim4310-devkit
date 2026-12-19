@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from contextlib import contextmanager
 
@@ -45,19 +44,7 @@ from .models import (
     config_spec,
     param_spec,
 )
-from .motion import (
-    DEFAULT_ACCEL_RPM_S,
-    DEFAULT_CRUISE_RPM,
-    DEFAULT_DECEL_RPM_S,
-    DEFAULT_FLOAT_DECAY_RPM_S,
-    DEFAULT_FLOAT_HZ,
-    DEFAULT_HOLD_HZ,
-    DEFAULT_HOLD_LIMIT_IQ_A,
-    DEFAULT_RAMP_S,
-    MotionPlan,
-    MotionReport,
-    MotionRunner,
-)
+from .motion import MOTION_MODES, MotionMode, MotionReport, MotionRunner
 from .transport import CanTransport
 
 EXIT_OK = 0
@@ -485,40 +472,7 @@ def cmd_raw(args) -> int:
 
 
 # --- 子命令: 运动 --------------------------------------------------------------
-def _target_rad(args) -> float:
-    if args.rad is not None:
-        return args.rad
-    if args.deg is not None:
-        return math.radians(args.deg)
-    return args.turns * 2.0 * math.pi
-
-
-def _build_plan(args, runner: MotionRunner) -> MotionPlan:
-    if args.command == "hold":
-        return runner.plan_hold(
-            limit_iq_a=args.limit_iq, seconds=args.seconds,
-            ramp_s=args.ramp, decel_rpm_s=args.decel, max_rpm=args.max_rpm,
-        )
-    if args.command == "float":
-        return runner.plan_float(
-            decay_rpm_s=args.decay, seconds=args.seconds,
-            ramp_s=args.ramp, decel_rpm_s=args.decel, max_rpm=args.max_rpm,
-        )
-    if args.command == "spin":
-        return runner.plan_spin(
-            args.rpm, args.seconds, ramp_s=args.ramp, accel_rpm_s=args.accel, decel_rpm_s=args.decel
-        )
-    if args.command == "torque":
-        return runner.plan_torque(args.nm, args.seconds, ramp_s=args.ramp, decel_rpm_s=args.decel)
-    return runner.plan_move(
-        _target_rad(args),
-        relative=args.command == "jog",
-        seconds=args.seconds,
-        cruise_rpm=args.rpm if args.rpm is not None else DEFAULT_CRUISE_RPM,
-    )
-
-
-def _make_printer(args):
+def _make_printer(args, mode: type[MotionMode]):
     """把执行器事件打印成实时行. JSON 模式不打印, 保持 stdout 只有 JSON."""
     if args.json:
         return None
@@ -536,6 +490,10 @@ def _make_printer(args):
         print(text, file=out, flush=True)
 
     def printer(kind: str, payload: dict) -> None:
+        mode_text = mode.format_event(kind, payload)
+        if mode_text is not None:
+            say(mode_text)
+            return
         if kind == "neutralize":
             what = "0x93 力矩 0" if payload.get("mode") == "torque" else "0x94 速度 0"
             say(f"  {what} 覆盖残留指令: RES = 0x{payload['res']:02X}")
@@ -554,30 +512,6 @@ def _make_printer(args):
             else:
                 say(f"  指令应答: RES = 0x{fb.res_code:02X}  反馈 temp={fb.temp_c} C pos={fb.pos_rad:+.4f} rad "
                     f"speed={fb.speed_rad_s:+.3f} rad/s torque={fb.torque_nm:+.4f} N·m")
-        elif kind == "hold_mode":
-            limit = payload.get("max_rpm")
-            limit_text = "" if limit is None else f", 速度上限 {limit:.1f} RPM"
-            force_limit = payload.get("limit_iq_a")
-            force_text = (
-                f"|Iq| 超过 {force_limit:g} A 才允许被拨动"
-                if force_limit else "受电驱 0x01 电流上限约束"
-            )
-            say(f"  静止保持模式: 目标速度 0, {force_text}{limit_text}; "
-                "外力未超限时保持停止, Ctrl-C 退出")
-        elif kind == "float_mode":
-            limit = payload.get("max_rpm")
-            limit_text = "" if limit is None else f", 速度上限 {limit:.1f} RPM"
-            say(f"  零重力漂浮模式: 待机 0x93 力矩 0, 检测到拨动后继续无力矩跟随; "
-                f"松手后按 {payload['decay_rpm_s']:g} RPM/s 主动缓降{limit_text}, Ctrl-C 退出")
-        elif kind == "float_state":
-            mode_state = payload["state"]
-            text = {
-                "driven": "检测到拨动, 无力矩跟随",
-                "decay": "检测到外力消失, 开始主动缓降",
-                "free": "检测到手介入, 退回无力矩跟随",
-                "idle": "停到低速, 回到无力矩待机",
-            }.get(mode_state, mode_state)
-            say(f"  零重力: {text} (rpm={payload['rpm']:+.2f})")
         elif kind == "interrupt":
             say("  收到中断, 按实际转速缓停后发 0x92")
         elif kind == "ramp":
@@ -622,89 +556,19 @@ def _print_report(args, report: MotionReport) -> int:
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False))
         return code
-    print(f"\n[结果] {'正常' if report.ok else '需关注'}")
-    zero = "" if report.res_zero is None else f" / 回零 {_res(report.res_zero)}"
-    hold_label = "力矩 0 保持" if report.kind == "float" else "速度 0 保持"
-    print(f"  响应码    启动 {_res(report.res_start)} / {hold_label} {_res(report.res_hold)} / "
-          f"指令 {_res(report.res_command)}{zero}")
-    if report.kind == "float" and report.decay_rpm_s is not None:
-        detail = f"缓降 {report.decay_rpm_s:g} RPM/s"
-        if report.max_rpm is not None:
-            detail += f", 速度上限 {report.max_rpm:.1f} RPM"
-        print(f"  零重力    {detail}")
-    if report.kind == "hold":
-        hold_text = (
-            f"软件力极限 {report.limit_iq_a:g} A"
-            if report.limit_iq_a else "不设软件力极限(受电驱 0x01 电流上限约束)"
-        )
-        if report.max_rpm is not None:
-            hold_text += f", 速度上限 {report.max_rpm:.1f} RPM"
-        print(f"  静止保持  {hold_text}, 超限前保持停止")
-    if report.ramp_s is not None:
-        applied = report.ramp_applied_s or 0.0
-        wanted = report.ramp_target_s or 0.0
-        if applied <= 0:
-            text = "不缓"
-        else:
-            text = f"{applied:.2f} s"
-            notes = []
-            if report.accel_rpm_s and wanted > report.ramp_s + 1e-9:
-                notes.append(f"{report.accel_rpm_s:g} RPM/s")
-            if wanted > applied + 1e-9:
-                notes.append(f"按此需 {wanted:.2f} s, 受运行时长限制")
-            if notes:
-                text += "(" + ", ".join(notes) + ")"
-        print(f"  缓启动    {text}")
-    if report.decel_s is not None:
-        from_rpm = "-" if report.decel_from_rpm is None else f"{report.decel_from_rpm:.1f} RPM"
-        print(f"  缓停止    {report.decel_s:.2f} s(起 {from_rpm})")
-    stop_text = ", ".join("无应答" if res < 0 else f"0x{res:02X}" for res in report.stop_res) or "-"
-    rpm_before = "-" if report.rpm_before_stop is None else f"{report.rpm_before_stop:.2f} RPM"
-    rpm_after = "-" if report.rpm_after_stop is None else f"{report.rpm_after_stop:.2f} RPM"
-    print(f"  停止      {stop_text}; 停止前 {rpm_before}, 停止后 {rpm_after}")
-    print(f"  峰值转速  {report.peak_rpm:.2f} RPM")
-    print(f"  总耗时    {report.total_s:.2f} s")
-    travel = "-" if report.travel_deg is None else f"{report.travel_deg:+.2f}°({report.travel_rad:+.5f} rad)"
-    start = "-" if report.angle_start is None else f"{report.angle_start:+.5f}"
-    end = "-" if report.angle_end is None else f"{report.angle_end:+.5f}"
-    print(f"  角度行程  {travel}; 起 {start} rad, 止 {end} rad")
-    temp = "-" if report.temp_max is None else f"{report.temp_max:.1f} C"
-    print(f"  最高温度  {temp}; Iq 峰值 {report.iq_peak:.3f} A")
-    print(f"  异常码    运行前 {_res(report.fault_before)}, 运行后 {_res(report.fault_after)}")
-    fb = report.feedback
-    if fb is not None and report.res_command == 0:
-        torque = "不换算" if fb.torque_nm is None else f"{fb.torque_nm:+.4f} N·m"
-        label = "首拍反馈" if report.ramp_s else "指令反馈"
-        print(f"  {label}  temp={fb.temp_c} C  pos={fb.pos_rad:+.5f} rad  speed={fb.speed_rad_s:+.4f} rad/s"
-              f"(折算 {fb.speed_rpm:+.2f} RPM)  torque={torque}")
-    rpm_seen = any(s.rpm is not None for s in report.samples)
-    if report.kind == "torque" and report.executed and not report.error and rpm_seen and report.peak_rpm < 1.0:
-        print("  提示: 轴几乎没动. 可能被外部负载挡住, 或力矩低于减速箱静摩擦/电流环死区; "
-              "本机空载实测约 0.3 N·m 起转, 可用 0.2~0.3 s 短脉冲加大力矩再试.")
-    if report.error:
-        print(f"  !! {report.error}")
-    if report.executed and not report.stopped_cleanly:
-        print("  !! 停止帧未被电驱确认: 请现场确认轴已停止, 必要时切断动力电源.")
+    for line in report.text_lines():
+        print(line)
     return code
 
 
-def _res(value: int | None) -> str:
-    return "-" if value is None else f"0x{value:02X}"
-
-
 def cmd_motion(args) -> int:
-    if args.command == "hold":
-        hz = args.hold_hz
-    elif args.command == "float":
-        hz = args.float_hz
-    else:
-        hz = args.hz
+    mode = args.motion_mode
     with open_link(args) as client:
-        runner = MotionRunner(client, hz=hz)
-        plan = _build_plan(args, runner)
+        runner = MotionRunner(client, hz=args.hz)
+        plan = mode.plan_from_args(args)
         info = sys.stderr if args.json else sys.stdout
         print(f"\n[运动] {plan.describe}", file=info, flush=True)
-        runner.on_event = _make_printer(args)
+        runner.on_event = _make_printer(args, mode)
         report = runner.run(plan)
     return _print_report(args, report)
 
@@ -815,89 +679,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_raw = add(sub, "raw", cmd_raw, "发送任意 8 字节帧")
     p_raw.add_argument("--hex", type=_hex_bytes, required=True, help="8 字节十六进制帧")
 
-    # 运动
-    p_spin = add(sub, "spin", cmd_motion, "速度模式运行(0x94); 默认按 120 RPM/s 爬坡, 缓停按实际转速")
-    p_spin.add_argument("--rpm", type=float, required=True, help="目标输出轴转速, 负值为反转")
-    p_spin.add_argument("--sec", dest="seconds", type=float, required=True, help="运行秒数(含缓启动)")
-    p_spin.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                        help=f"缓启动时长下限, 也是缓停止下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)")
-    p_spin.add_argument("--accel-rpm-s", dest="accel", type=float, default=DEFAULT_ACCEL_RPM_S,
-                        help=f"缓启动加速度 RPM/s(默认 {DEFAULT_ACCEL_RPM_S:g}; 120 RPM 需 1.0 s; 0 = 只用 --ramp)")
-    p_spin.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
-                        help=f"缓停止减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g}; 越大停得越快; 0 = 只用 --ramp)")
-    p_spin.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
-    p_move = add(sub, "move", cmd_motion, "到绝对位置(0x95)")
-    _add_target_args(p_move)
-    p_jog = add(sub, "jog", cmd_motion, "相对当前位置转动(0x95)")
-    _add_target_args(p_jog)
-    p_torque = add(sub, "torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 停止时按实际转速缓减速")
-    p_torque.add_argument("--nm", type=float, required=True,
-                          help="目标力矩 N·m; 0.1 N·m 量级常低于静摩擦只出力不转, 空载约 0.3 N·m 起转")
-    p_torque.add_argument("--sec", dest="seconds", type=float, default=0.2, help="运行秒数(默认 0.2)")
-    p_torque.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                          help=f"缓启动秒数, 也是缓停止时长下限(默认 {DEFAULT_RAMP_S:g}; 0 = 缓启动阶跃)")
-    p_torque.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
-                          help=f"缓停止减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g}; 越大停得越快; 0 = 只用 --ramp)")
-    p_torque.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
-    p_hold = add(
-        sub, "hold", cmd_motion,
-        "静止保持模式(0x94 目标速度 0); 外力未超限时保持停止, 超限才允许被拨动",
-        "静止保持模式: 电驱持续使能, 主机每拍把 0x94 目标速度设为 0, 速度环把输出轴"
-        "刹停并保持不动; 施加的力超过电驱 0x01 电流上限对应的力矩时轴才会被拨动. "
-        "默认不设软件上限(--limit-iq-a 0), 始终目标 0. 可选 --limit-iq-a 给出更低的"
-        "软件力极限: 每拍读 0xB4/0x09 |Iq|, 达到该值时该拍目标改为实测转速, 不再加力"
-        "对抗, 允许轴被拨动; 外力撤掉后目标回到 0 重新刹停. 退出时按实际转速缓停再发 "
-        "0x92. GIM rev2.2 没有内置无重力/阻尼寄存器.",
-    )
-    p_hold.add_argument(
-        "--limit-iq-a", dest="limit_iq", type=float,
-        default=DEFAULT_HOLD_LIMIT_IQ_A,
-        help=f"可选的软件力极限判定电流 A; |Iq| 达到该值时才允许轴被拨动(默认 {DEFAULT_HOLD_LIMIT_IQ_A:g} = 不设软件上限, 由电驱 0x01 上限决定)",
-    )
-    p_hold.add_argument("--sec", dest="seconds", type=float, default=None,
-                        help="最长运行秒数; 不给则直到 Ctrl-C")
-    p_hold.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                        help=f"退出时缓停时长下限(默认 {DEFAULT_RAMP_S:g})")
-    p_hold.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
-                        help=f"退出时缓停减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g})")
-    p_hold.add_argument("--max-rpm", dest="max_rpm", type=float, default=None,
-                        help="速度指令上限 RPM; 不给则按 0x02/0x11 推算")
-    p_hold.add_argument("--hz", dest="hold_hz", type=float, default=DEFAULT_HOLD_HZ,
-                        help=f"控制/监视频率(默认 {DEFAULT_HOLD_HZ:g})")
-    p_float = add(
-        sub, "float", cmd_motion,
-        "零重力漂浮模式: 待机 0x93 力矩 0, 手拨自由转动, 松手后力矩缓降",
-        "零重力漂浮模式: 全程使用 0x93 力矩模式. 使能与手拨期间保持 0 N·m (零 Iq, "
-        "无电磁阻力, 只有减速器摩擦), 手可以自由拨动; 检测到拨动后继续无力矩跟随, "
-        "从转速峰值回落(判定手已松开) 后输出很小的缓降力矩(摩擦前馈 + 小 P 修正, "
-        "斜率限制), 按 --decay-rpm-s 参考斜率主动缓降; 缓降中转速偏离参考超过阈值视为"
-        "手重新介入, 立即把力矩缓释到 0 进入无力矩跟随; 停到低速后回到无力矩待机, "
-        "可再次拨动. 退出时按实际转速缓停再发 0x92.",
-    )
-    p_float.add_argument("--decay-rpm-s", dest="decay", type=float, default=DEFAULT_FLOAT_DECAY_RPM_S,
-                         help=f"松手后参考缓降斜率 RPM/s(默认 {DEFAULT_FLOAT_DECAY_RPM_S:g})")
-    p_float.add_argument("--sec", dest="seconds", type=float, default=None,
-                         help="最长运行秒数; 不给则直到 Ctrl-C")
-    p_float.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
-                         help=f"退出时缓停时长下限(默认 {DEFAULT_RAMP_S:g})")
-    p_float.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
-                         help=f"退出时缓停减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g})")
-    p_float.add_argument("--max-rpm", dest="max_rpm", type=float, default=None,
-                         help="缓降参考转速上限 RPM; 不给则按 0x02/0x11 推算")
-    p_float.add_argument("--hz", dest="float_hz", type=float, default=DEFAULT_FLOAT_HZ,
-                         help=f"控制/监视频率(默认 {DEFAULT_FLOAT_HZ:g})")
+    # 运动: 每个模式模块自己注册子命令与参数
+    def add_motion(name: str, help_text: str, description: str | None = None) -> argparse.ArgumentParser:
+        return add(sub, name, cmd_motion, help_text, description)
+
+    for mode in MOTION_MODES:
+        mode.add_cli(add_motion)
 
     return parser
-
-
-def _add_target_args(parser: argparse.ArgumentParser) -> None:
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--rad", type=float, help="目标位置/增量, rad")
-    group.add_argument("--deg", type=float, help="目标位置/增量, 度")
-    group.add_argument("--turns", type=float, help="目标位置/增量, 圈")
-    parser.add_argument("--sec", dest="seconds", type=float, default=None, help="运动时长; 不给则按巡航转速推算")
-    parser.add_argument("--rpm", type=float, default=None, help=f"巡航转速(默认 {DEFAULT_CRUISE_RPM:g} RPM)")
-    parser.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
 
 
 # --- 入口 --------------------------------------------------------------------

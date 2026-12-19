@@ -25,7 +25,12 @@ from devkit.motion import (
     FLOAT_START_RPM,
     MIN_MOVE_S,
     FloatController,
+    FloatMode,
+    HoldMode,
     MotionRunner,
+    MoveMode,
+    SpinMode,
+    TorqueMode,
     decel_seconds,
     hold_target,
     ramp_in_setpoint,
@@ -62,7 +67,7 @@ def make_runner(drive: MockGimDrive | None = None, **runner_kwargs) -> Rig:
 class SpinTest(unittest.TestCase):
     def test_spin_runs_and_stops(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_spin(20, 0.5))
+        report = rig.runner.run(SpinMode.plan(20, 0.5))
         self.assertTrue(report.executed)
         self.assertTrue(report.ok, (report.error, report.stop_res))
         self.assertEqual(report.res_start, 0)
@@ -80,7 +85,7 @@ class SpinTest(unittest.TestCase):
 
     def test_negative_speed_travels_backwards(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_spin(-20, 0.5))
+        report = rig.runner.run(SpinMode.plan(-20, 0.5))
         self.assertTrue(report.ok, report.error)
         self.assertLess(report.travel_deg, 0)
 
@@ -89,12 +94,12 @@ class SpinTest(unittest.TestCase):
         for args in ((float("inf"), 1.0), (20, 0.0), (20, -1.0)):
             with self.subTest(args=args):
                 with self.assertRaises(ConfigError):
-                    rig.runner.plan_spin(*args)
+                    SpinMode.plan(*args)
 
     def test_large_speed_is_allowed(self) -> None:
         """限值已移除: 400 RPM 只做编码, 不再在规划阶段拒绝."""
         rig = make_runner()
-        self.assertEqual(rig.runner.plan_spin(400, 1.0).value, 400)
+        self.assertEqual(SpinMode.plan(400, 1.0).rpm, 400)
 
 
 class EnableSequenceTest(unittest.TestCase):
@@ -103,7 +108,7 @@ class EnableSequenceTest(unittest.TestCase):
         rig = make_runner()
         rig.client.speed(60, 500)
         self.assertEqual(rig.drive._pending[1], 60)
-        report = rig.runner.run(rig.runner.plan_spin(20, 0.3))
+        report = rig.runner.run(SpinMode.plan(20, 0.3))
         self.assertTrue(report.ok, report.error)
         self.assertEqual(report.res_neutral, 0)
         self.assertLessEqual(report.peak_rpm, 20.5)
@@ -124,17 +129,17 @@ class EnableSequenceTest(unittest.TestCase):
 
         rig = make_runner(_NeutralizeRejectedDrive())
         with self.assertRaises(ResponseError):
-            rig.runner.run(rig.runner.plan_spin(20, 0.3))
+            rig.runner.run(SpinMode.plan(20, 0.3))
         self.assertNotIn(frames.CMD_START, rig.drive.control_log)
         self.assertFalse(rig.drive.enabled)
 
     def test_back_to_back_runs_survive_restart_lockout(self) -> None:
         """实机在停止后 0.3~0.4 s 内拒绝启动: 第二次运行必须重试到成功."""
         rig = make_runner()
-        self.assertTrue(rig.runner.run(rig.runner.plan_spin(20, 0.2)).ok)
+        self.assertTrue(rig.runner.run(SpinMode.plan(20, 0.2)).ok)
         events: list[str] = []
         rig.runner.on_event = lambda kind, payload: events.append(kind)
-        second = rig.runner.run(rig.runner.plan_spin(20, 0.2))
+        second = rig.runner.run(SpinMode.plan(20, 0.2))
         self.assertTrue(second.ok, second.error)
         self.assertEqual(second.res_start, 0)
         self.assertIn("enable_retry", events)
@@ -153,7 +158,7 @@ class EnableSequenceTest(unittest.TestCase):
             return original(frame)
 
         rig.drive.handle = always_reject_start
-        report = rig.runner.run(rig.runner.plan_spin(20, 0.2))
+        report = rig.runner.run(SpinMode.plan(20, 0.2))
         self.assertEqual(report.res_start, 1)
         self.assertFalse(report.ok)
         self.assertTrue(report.executed)
@@ -206,7 +211,7 @@ class RampTest(unittest.TestCase):
 
     def test_speed_ramp_goes_up_holds_and_comes_back_to_zero(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_spin(60, 1.0, ramp_s=0.2))
+        report = rig.runner.run(SpinMode.plan(60, 1.0, ramp_s=0.2))
         self.assertTrue(report.ok, report.error)
         self.assertEqual(report.ramp_s, 0.2)
         self.assertAlmostEqual(report.ramp_target_s or 0.0, 0.5, places=6)  # 60 RPM / 120 RPM/s
@@ -236,7 +241,7 @@ class RampTest(unittest.TestCase):
 
     def test_acceleration_scales_with_target_speed(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_spin(120, 2.0, ramp_s=0.2))
+        report = rig.runner.run(SpinMode.plan(120, 2.0, ramp_s=0.2))
         self.assertTrue(report.ok, report.error)
         self.assertEqual(report.accel_rpm_s, 120)
         self.assertAlmostEqual(report.ramp_target_s or 0.0, 1.0, places=6)  # 120 RPM / 120 RPM/s
@@ -248,7 +253,7 @@ class RampTest(unittest.TestCase):
 
     def test_torque_mode_brakes_via_speed_loop(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_torque(0.3, 0.2, ramp_s=0.05))
+        report = rig.runner.run(TorqueMode.plan(0.3, 0.2, ramp_s=0.05))
         self.assertTrue(report.ok, report.error)
 
         torque_cmds = [
@@ -266,7 +271,7 @@ class RampTest(unittest.TestCase):
 
     def test_torque_mode_releases_torque_when_shaft_is_still(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_torque(0.001, 0.2, ramp_s=0.1))
+        report = rig.runner.run(TorqueMode.plan(0.001, 0.2, ramp_s=0.1))
         self.assertTrue(report.ok, report.error)
         self.assertLess(report.decel_from_rpm or 0.0, 5.0)
         self.assertAlmostEqual(report.decel_s or 0.0, 0.1, places=6)
@@ -277,12 +282,12 @@ class RampTest(unittest.TestCase):
 
     def test_higher_speed_takes_longer_to_stop(self) -> None:
         slow_rig = make_runner()
-        slow = slow_rig.runner.run(slow_rig.runner.plan_spin(30, 0.3, ramp_s=0.1))
+        slow = slow_rig.runner.run(SpinMode.plan(30, 0.3, ramp_s=0.1))
         self.assertTrue(slow.ok, slow.error)
         self.assertAlmostEqual(slow.decel_s or 0.0, 0.25, places=6)  # 30 RPM / 120 RPM/s
 
         fast_rig = make_runner()
-        fast = fast_rig.runner.run(fast_rig.runner.plan_spin(120, 1.5, ramp_s=0.1))
+        fast = fast_rig.runner.run(SpinMode.plan(120, 1.5, ramp_s=0.1))
         self.assertTrue(fast.ok, fast.error)
         self.assertAlmostEqual(fast.decel_s or 0.0, 1.0, delta=0.2)  # 120 RPM / 120 RPM/s
         self.assertGreater(fast.decel_s or 0.0, slow.decel_s or 0.0)
@@ -292,14 +297,14 @@ class RampTest(unittest.TestCase):
 
     def test_ramp_is_clamped_by_duration(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_spin(30, 0.2, ramp_s=1.0))
+        report = rig.runner.run(SpinMode.plan(30, 0.2, ramp_s=1.0))
         self.assertTrue(report.ok, report.error)
         self.assertAlmostEqual(report.ramp_applied_s or 0.0, 0.2, places=6)
         rig.client.close()
 
     def test_zero_ramp_keeps_step(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_spin(20, 0.3, ramp_s=0))
+        report = rig.runner.run(SpinMode.plan(20, 0.3, ramp_s=0))
         self.assertTrue(report.ok, report.error)
         self.assertEqual(report.ramp_s, 0.0)
         self.assertEqual(report.ramp_applied_s, 0.0)
@@ -314,7 +319,7 @@ class RampTest(unittest.TestCase):
         运行时长上缓慢逼近 (spin --rpm 400 --sec 40 到最后几秒才接近 400 RPM).
         """
         rig = make_runner()  # hz = 100 -> 10 ms
-        report = rig.runner.run(rig.runner.plan_spin(60, 1.0, ramp_s=0.2))
+        report = rig.runner.run(SpinMode.plan(60, 1.0, ramp_s=0.2))
         self.assertTrue(report.ok, report.error)
 
         sent = [bytes(f.data) for f in rig.transport.sent]
@@ -332,13 +337,13 @@ class RampTest(unittest.TestCase):
     def test_negative_ramp_is_rejected(self) -> None:
         rig = make_runner()
         with self.assertRaises(ConfigError):
-            rig.runner.plan_spin(20, 1.0, ramp_s=-0.1)
+            SpinMode.plan(20, 1.0, ramp_s=-0.1)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_torque(0.1, 1.0, ramp_s=float("nan"))
+            TorqueMode.plan(0.1, 1.0, ramp_s=float("nan"))
         with self.assertRaises(ConfigError):
-            rig.runner.plan_spin(20, 1.0, accel_rpm_s=-1)
+            SpinMode.plan(20, 1.0, accel_rpm_s=-1)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_spin(20, 1.0, decel_rpm_s=-1)
+            SpinMode.plan(20, 1.0, decel_rpm_s=-1)
 
     def test_keyboard_interrupt_mid_ramp_eases_down_before_stop(self) -> None:
         rig = make_runner()
@@ -351,7 +356,7 @@ class RampTest(unittest.TestCase):
                 raise KeyboardInterrupt
 
         rig.runner.on_event = interrupt
-        report = rig.runner.run(rig.runner.plan_spin(40, 1.0, ramp_s=0.2))
+        report = rig.runner.run(SpinMode.plan(40, 1.0, ramp_s=0.2))
         self.assertIn("中断", report.error)
         self.assertEqual(report.res_zero, 0)
         self.assertIsNotNone(report.decel_s)
@@ -371,7 +376,7 @@ class AlwaysStopTest(unittest.TestCase):
                 raise KeyboardInterrupt
 
         rig.runner.on_event = interrupt
-        report = rig.runner.run(rig.runner.plan_spin(20, 0.3))
+        report = rig.runner.run(SpinMode.plan(20, 0.3))
         self.assertTrue(report.executed)
         self.assertEqual(report.stop_res, [0])
         self.assertIn("中断", report.error)
@@ -386,7 +391,7 @@ class AlwaysStopTest(unittest.TestCase):
                 return super().handle(data)
 
         rig = make_runner(_ResRejectedDrive())
-        report = rig.runner.run(rig.runner.plan_spin(20, 0.3))
+        report = rig.runner.run(SpinMode.plan(20, 0.3))
         self.assertTrue(report.executed)
         self.assertFalse(report.ok)
         self.assertIn("ResponseError", report.error)
@@ -407,7 +412,7 @@ class AlwaysStopTest(unittest.TestCase):
                 return super().handle(data)
 
         rig = make_runner(DeafStopDrive())
-        report = rig.runner.run(rig.runner.plan_spin(20, 0.2))
+        report = rig.runner.run(SpinMode.plan(20, 0.2))
         self.assertEqual(report.stop_res, [-1, 0])
         self.assertEqual(rig.drive.stop_seen, 2)
 
@@ -416,7 +421,7 @@ class MoveTest(unittest.TestCase):
     def test_absolute_move(self) -> None:
         rig = make_runner()
         start = rig.drive.angle_rad
-        report = rig.runner.run(rig.runner.plan_move(start + 0.2, seconds=0.5))
+        report = rig.runner.run(MoveMode.plan(start + 0.2, seconds=0.5))
         self.assertTrue(report.ok, report.error)
         self.assertAlmostEqual(rig.drive.angle_rad, start + 0.2, places=3)
         self.assertAlmostEqual(report.travel_rad, 0.2, places=3)
@@ -424,14 +429,14 @@ class MoveTest(unittest.TestCase):
     def test_jog_is_relative(self) -> None:
         rig = make_runner()
         start = rig.drive.angle_rad
-        report = rig.runner.run(rig.runner.plan_move(-0.2, relative=True, cruise_rpm=60))
+        report = rig.runner.run(MoveMode.plan(-0.2, relative=True, cruise_rpm=60))
         self.assertTrue(report.ok, report.error)
         self.assertAlmostEqual(rig.drive.angle_rad, start - 0.2, places=3)
         self.assertGreaterEqual(report.duration_s, MIN_MOVE_S)
 
     def test_default_cruise_is_slow(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_move(rig.drive.angle_rad + 0.3))
+        report = rig.runner.run(MoveMode.plan(rig.drive.angle_rad + 0.3))
         self.assertTrue(report.ok, report.error)
         self.assertLessEqual(report.peak_rpm, 31)
 
@@ -439,14 +444,14 @@ class MoveTest(unittest.TestCase):
 class TorqueTest(unittest.TestCase):
     def test_small_torque_pulse(self) -> None:
         rig = make_runner()
-        report = rig.runner.run(rig.runner.plan_torque(0.02, 0.2))
+        report = rig.runner.run(TorqueMode.plan(0.02, 0.2))
         self.assertTrue(report.ok, report.error)
         self.assertGreater(report.travel_deg, 0)
         self.assertFalse(rig.drive.enabled)
 
     def test_torque_plan_keeps_requested_value(self) -> None:
         rig = make_runner()
-        self.assertEqual(rig.runner.plan_torque(1.5, 0.2).value, 1.5)
+        self.assertEqual(TorqueMode.plan(1.5, 0.2).torque_nm, 1.5)
 
 
 class _HighIqDrive(MockGimDrive):
@@ -492,25 +497,23 @@ class HoldTest(unittest.TestCase):
 
     def test_plan_hold_defaults_and_validation(self) -> None:
         rig = make_runner()
-        plan = rig.runner.plan_hold()
+        plan = HoldMode.plan()
         self.assertEqual(plan.kind, "hold")
-        self.assertEqual(plan.mode, "speed")
         self.assertEqual(plan.limit_iq_a, DEFAULT_HOLD_LIMIT_IQ_A)
         self.assertEqual(plan.limit_iq_a, 0.0)
-        self.assertEqual(plan.decay_rpm_s, 0.0)
         self.assertIsNone(plan.duration_ms)
         self.assertIsNone(plan.max_rpm)
-        self.assertIsNone(rig.runner.plan_hold(limit_iq_a=None).limit_iq_a)
+        self.assertIsNone(HoldMode.plan(limit_iq_a=None).limit_iq_a)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_hold(limit_iq_a=-0.1)
+            HoldMode.plan(limit_iq_a=-0.1)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_hold(limit_iq_a=float("nan"))
+            HoldMode.plan(limit_iq_a=float("nan"))
         with self.assertRaises(ConfigError):
-            rig.runner.plan_hold(seconds=0)
+            HoldMode.plan(seconds=0)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_hold(max_rpm=0)
+            HoldMode.plan(max_rpm=0)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_hold(ramp_s=-0.1)
+            HoldMode.plan(ramp_s=-0.1)
 
     def test_hold_brakes_and_keeps_stopped_below_limit(self) -> None:
         rig = make_runner()
@@ -524,7 +527,7 @@ class HoldTest(unittest.TestCase):
 
         rig.runner.on_event = inject
         report = rig.runner.run(
-            rig.runner.plan_hold(
+            HoldMode.plan(
                 seconds=0.4, ramp_s=0.05, decel_rpm_s=480, max_rpm=200,
                 limit_iq_a=1.0,
             )
@@ -556,7 +559,7 @@ class HoldTest(unittest.TestCase):
 
         rig.runner.on_event = inject
         report = rig.runner.run(
-            rig.runner.plan_hold(
+            HoldMode.plan(
                 seconds=0.2, ramp_s=0.05, decel_rpm_s=480, max_rpm=200,
                 limit_iq_a=1.0,
             )
@@ -586,7 +589,7 @@ class HoldTest(unittest.TestCase):
 
         rig.runner.on_event = inject
         report = rig.runner.run(
-            rig.runner.plan_hold(
+            HoldMode.plan(
                 seconds=0.15, ramp_s=0.05, decel_rpm_s=480, max_rpm=10,
             )
         )
@@ -609,7 +612,7 @@ class HoldTest(unittest.TestCase):
         rig.drive.configs[(0x00, 0x11)] = 10  # 输出上限 = 10 RPM
         rig.drive.omega_rad_s = 50.0 * (2.0 * 3.141592653589793 / 60.0)
         report = rig.runner.run(
-            rig.runner.plan_hold(seconds=0.12, ramp_s=0.05, decel_rpm_s=480)
+            HoldMode.plan(seconds=0.12, ramp_s=0.05, decel_rpm_s=480)
         )
         self.assertTrue(report.ok, report.error)
         self.assertAlmostEqual(report.max_rpm or 0.0, 10.0, places=6)
@@ -633,7 +636,7 @@ class HoldTest(unittest.TestCase):
                 raise KeyboardInterrupt
 
         rig.runner.on_event = interrupt
-        report = rig.runner.run(rig.runner.plan_hold(seconds=None, ramp_s=0.05, decel_rpm_s=480))
+        report = rig.runner.run(HoldMode.plan(seconds=None, ramp_s=0.05, decel_rpm_s=480))
         self.assertTrue(fired)
         self.assertEqual(report.error, "")
         self.assertTrue(report.ok, (report.error, report.stop_res))
@@ -654,24 +657,23 @@ class FloatTest(unittest.TestCase):
 
     def test_plan_float_defaults_and_validation(self) -> None:
         rig = make_runner()
-        plan = rig.runner.plan_float()
+        plan = FloatMode.plan()
         self.assertEqual(plan.kind, "float")
-        self.assertEqual(plan.mode, "speed")
         self.assertEqual(plan.decay_rpm_s, DEFAULT_FLOAT_DECAY_RPM_S)
         self.assertIsNone(plan.duration_ms)
         self.assertIsNone(plan.max_rpm)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_float(decay_rpm_s=0)
+            FloatMode.plan(decay_rpm_s=0)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_float(decay_rpm_s=-1)
+            FloatMode.plan(decay_rpm_s=-1)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_float(decay_rpm_s=float("nan"))
+            FloatMode.plan(decay_rpm_s=float("nan"))
         with self.assertRaises(ConfigError):
-            rig.runner.plan_float(seconds=0)
+            FloatMode.plan(seconds=0)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_float(max_rpm=0)
+            FloatMode.plan(max_rpm=0)
         with self.assertRaises(ConfigError):
-            rig.runner.plan_float(ramp_s=-0.1)
+            FloatMode.plan(ramp_s=-0.1)
 
     def test_float_controller_filters_single_glitch(self) -> None:
         ctrl = FloatController()
@@ -792,7 +794,7 @@ class FloatTest(unittest.TestCase):
 
         rig.runner.on_event = scripted
         report = rig.runner.run(
-            rig.runner.plan_float(
+            FloatMode.plan(
                 decay_rpm_s=20, seconds=0.4, ramp_s=0.05, decel_rpm_s=480, max_rpm=200
             )
         )
@@ -826,7 +828,7 @@ class FloatTest(unittest.TestCase):
                 raise KeyboardInterrupt
 
         rig.runner.on_event = interrupt
-        report = rig.runner.run(rig.runner.plan_float(seconds=None, ramp_s=0.05, decel_rpm_s=480))
+        report = rig.runner.run(FloatMode.plan(seconds=None, ramp_s=0.05, decel_rpm_s=480))
         self.assertTrue(fired)
         self.assertEqual(report.error, "")
         self.assertTrue(report.ok, (report.error, report.stop_res))

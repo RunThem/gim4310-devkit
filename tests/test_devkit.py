@@ -386,6 +386,36 @@ class CliSmokeTest(unittest.TestCase):
         self.assertEqual(payload["readings"][0]["key"], "fault")
         self.assertIn("[链路]", err)
 
+    def test_link_options_work_before_and_after_subcommand(self):
+        drive = MockGimDrive(drive_id=7)
+        captured: dict[str, object] = {}
+
+        def fake_build(args) -> GimClient:
+            captured.update(vars(args))
+            return GimClient(FakeTransport(drive), drive.drive_id, timeout_s=0.05, retries=1)
+
+        options = [
+            "--id", "7", "--bitrate", "1M", "--channel", "can0", "--interface", "socketcan",
+            "--timeout", "0.5", "--retries", "4", "--json", "--show-frames", "-v",
+        ]
+        for argv in (options + ["version"], ["version"] + options):
+            with self.subTest(argv=argv):
+                captured.clear()
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch("devkit.cli.build_client", fake_build), \
+                        redirect_stdout(out), redirect_stderr(err):
+                    code = cli_main(argv)
+                self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+                self.assertEqual(captured["drive_id"], 7)
+                self.assertEqual(captured["bitrate"], 1_000_000)
+                self.assertEqual(captured["channel"], "can0")
+                self.assertEqual(captured["interface"], "socketcan")
+                self.assertEqual(captured["timeout"], 0.5)
+                self.assertEqual(captured["retries"], 4)
+                self.assertTrue(captured["json"])
+                self.assertTrue(captured["show_frames"])
+                self.assertTrue(captured["verbose"])
+
     def test_version_shows_request_frame(self):
         code, out, _, _ = self._run(["version", "--show-frames"])
         self.assertEqual(code, 0)

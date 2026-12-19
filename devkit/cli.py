@@ -648,19 +648,27 @@ def cmd_motion(args) -> int:
 
 
 # --- 参数结构 ----------------------------------------------------------------
-COMMON = argparse.ArgumentParser(add_help=False)
-COMMON.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出(元信息走 stderr)")
-COMMON.add_argument("--show-frames", action="store_true", default=argparse.SUPPRESS, help="显示原始请求/应答帧")
-COMMON.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help="显示耗时等细节")
+# 每个解析器都要新建 parent 实例. argparse 的 parent action 是共享对象:
+# 在主解析器上 set_defaults 会把子命令里的同款 action 默认值一起改掉, 子命令解析完后
+# 再覆盖主解析器的结果, 导致写在子命令前的全局参数被默认值冲掉.
+def _common_parent() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出(元信息走 stderr)")
+    p.add_argument("--show-frames", action="store_true", default=argparse.SUPPRESS, help="显示原始请求/应答帧")
+    p.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help="显示耗时等细节")
+    return p
 
-LINK = argparse.ArgumentParser(add_help=False)
-LINK.add_argument("--id", dest="drive_id", type=_int_auto, default=argparse.SUPPRESS,
-                  help="电驱 CAN ID(出厂默认 1)")
-LINK.add_argument("--bitrate", type=_bitrate, default=argparse.SUPPRESS, help="波特率 500k / 1M / 500000(默认 500k)")
-LINK.add_argument("--channel", default=argparse.SUPPRESS, help="适配器通道(默认 PCAN_USBBUS1)")
-LINK.add_argument("--interface", default=argparse.SUPPRESS, help="python-can 后端(默认 pcan)")
-LINK.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="单次应答超时秒数(默认 0.25)")
-LINK.add_argument("--retries", type=int, default=argparse.SUPPRESS, help="重试次数(默认 2)")
+
+def _link_parent() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--id", dest="drive_id", type=_int_auto, default=argparse.SUPPRESS,
+                   help="电驱 CAN ID(出厂默认 1)")
+    p.add_argument("--bitrate", type=_bitrate, default=argparse.SUPPRESS, help="波特率 500k / 1M / 500000(默认 500k)")
+    p.add_argument("--channel", default=argparse.SUPPRESS, help="适配器通道(默认 PCAN_USBBUS1)")
+    p.add_argument("--interface", default=argparse.SUPPRESS, help="python-can 后端(默认 pcan)")
+    p.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="单次应答超时秒数(默认 0.25)")
+    p.add_argument("--retries", type=int, default=argparse.SUPPRESS, help="重试次数(默认 2)")
+    return p
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -683,7 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python devkit.py raw --hex \"84 00 11 00 00 00 00 00\"\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        parents=[COMMON, LINK],
+        parents=[_common_parent(), _link_parent()],
     )
     parser.set_defaults(
         drive_id=DEFAULT_DRIVE_ID, bitrate=DEFAULT_BITRATE, channel=DEFAULT_CHANNEL,
@@ -692,61 +700,59 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    def add(name: str, func, help_text: str, parents=(COMMON, LINK)) -> argparse.ArgumentParser:
-        p = sub.add_parser(name, parents=list(parents), help=help_text, description=help_text)
+    def add(subparsers, name: str, func, help_text: str,
+            description: str | None = None) -> argparse.ArgumentParser:
+        p = subparsers.add_parser(
+            name,
+            parents=[_common_parent(), _link_parent()],
+            help=help_text,
+            description=description or help_text,
+        )
         p.set_defaults(func=func)
         return p
 
     # 只读
-    p_status = add("status", cmd_status, "按联机顺序做一次只读体检(异常 -> 版本 -> 配置 -> 指标)")
+    p_status = add(sub, "status", cmd_status, "按联机顺序做一次只读体检(异常 -> 版本 -> 配置 -> 指标)")
     p_status.add_argument("--full", action="store_true", help="含全部配置项与参数项")
-    add("version", cmd_read, "获取版本(B1)")
-    add("fault", cmd_read, "获取异常(B2); 异常态下仍可用")
-    p_ind = add("indicator", cmd_read, "获取指标项(B4), 默认 0x00/0x01/0x02/0x13/0x14")
+    add(sub, "version", cmd_read, "获取版本(B1)")
+    add(sub, "fault", cmd_read, "获取异常(B2); 异常态下仍可用")
+    p_ind = add(sub, "indicator", cmd_read, "获取指标项(B4), 默认 0x00/0x01/0x02/0x13/0x14")
     p_ind.add_argument("item", nargs="*", type=_int_auto, help="指标项 ID, 如 0x13 0x14")
 
     # 配置项
-    p_cfg = sub.add_parser("config", parents=[COMMON, LINK], help="配置项: get / set / dump / refresh / reset",
-                           description="配置项(0x83/0x84/0x82/0x81)")
+    p_cfg = add(sub, "config", cmd_config, "配置项: get / set / dump / refresh / reset",
+                "配置项(0x83/0x84/0x82/0x81)")
     cfg_sub = p_cfg.add_subparsers(dest="action", required=True)
-    p = cfg_sub.add_parser("get", parents=[COMMON, LINK], help="读配置项(0x84)")
+    p = add(cfg_sub, "get", cmd_config, "读配置项(0x84)")
     p.add_argument("item", help="编号 0x11 / 17 / 1/0x03, 或别名 gear, kt, protocol ...")
     p.add_argument("--type", type=_int_auto, default=None, choices=(0, 1), help="0=int32, 1=float32")
-    p.set_defaults(func=cmd_config)
-    p = cfg_sub.add_parser("set", parents=[COMMON, LINK], help="写配置项(0x83)")
+    p = add(cfg_sub, "set", cmd_config, "写配置项(0x83)")
     p.add_argument("item")
     p.add_argument("value")
     p.add_argument("--type", type=_int_auto, default=None, choices=(0, 1), help="0=int32, 1=float32")
-    p.set_defaults(func=cmd_config)
-    p = cfg_sub.add_parser("dump", parents=[COMMON, LINK], help="读全部配置项")
+    p = add(cfg_sub, "dump", cmd_config, "读全部配置项")
     p.add_argument("--type", type=_int_auto, default=None, choices=(0, 1), help="只读某一段")
-    p.set_defaults(func=cmd_config)
-    p = cfg_sub.add_parser("refresh", parents=[COMMON, LINK], help="刷新配置使生效(0x82)")
-    p.set_defaults(func=cmd_config)
-    p = cfg_sub.add_parser("reset", parents=[COMMON, LINK], help="重置全部配置项(0x81)")
-    p.set_defaults(func=cmd_config)
+    add(cfg_sub, "refresh", cmd_config, "刷新配置使生效(0x82)")
+    add(cfg_sub, "reset", cmd_config, "重置全部配置项(0x81)")
 
     # 参数项
-    p_par = sub.add_parser("param", parents=[COMMON, LINK], help="参数项: get / set / dump",
-                           description="参数项(0xA1/0xA2): 控制环增益")
+    p_par = add(sub, "param", cmd_param, "参数项: get / set / dump",
+                "参数项(0xA1/0xA2): 控制环增益")
     par_sub = p_par.add_subparsers(dest="action", required=True)
-    p = par_sub.add_parser("get", parents=[COMMON, LINK], help="读参数项(0xA2)")
+    p = add(par_sub, "get", cmd_param, "读参数项(0xA2)")
     p.add_argument("item", type=_int_auto)
-    p.set_defaults(func=cmd_param)
-    p = par_sub.add_parser("set", parents=[COMMON, LINK], help="写参数项(0xA1)")
+    p = add(par_sub, "set", cmd_param, "写参数项(0xA1)")
     p.add_argument("item", type=_int_auto)
     p.add_argument("value", type=_int_auto)
-    p.set_defaults(func=cmd_param)
-    p = par_sub.add_parser("dump", parents=[COMMON, LINK], help="读全部参数项")
-    p.set_defaults(func=cmd_param)
+    add(par_sub, "dump", cmd_param, "读全部参数项")
 
     # 停止与 raw
-    add("stop", cmd_stop, "停止电机(0x92), 唯一能停车的帧")
-    p_raw = add("raw", cmd_raw, "发送任意 8 字节帧")
+    add(sub, "stop", cmd_stop, "停止电机(0x92), 唯一能停车的帧")
+    p_raw = add(sub, "raw", cmd_raw, "发送任意 8 字节帧")
     p_raw.add_argument("--hex", type=_hex_bytes, required=True, help="8 字节十六进制帧")
 
     # 运动
-    p_spin = add("spin", cmd_motion, "速度模式运行(0x94); 默认按 120 RPM/s 爬坡, 缓停按实际转速")
+    p_spin = add(sub, "spin", cmd_motion, "速度模式运行(0x94); 默认按 120 RPM/s 爬坡, 缓停按实际转速")
     p_spin.add_argument("--rpm", type=float, required=True, help="目标输出轴转速, 负值为反转")
     p_spin.add_argument("--seconds", type=float, required=True, help="运行秒数(含缓启动)")
     p_spin.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
@@ -756,11 +762,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_spin.add_argument("--decel-rpm-s", dest="decel", type=float, default=DEFAULT_DECEL_RPM_S,
                         help=f"缓停止减速斜率 RPM/s(默认 {DEFAULT_DECEL_RPM_S:g}; 越大停得越快; 0 = 只用 --ramp)")
     p_spin.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
-    p_move = add("move", cmd_motion, "到绝对位置(0x95)")
+    p_move = add(sub, "move", cmd_motion, "到绝对位置(0x95)")
     _add_target_args(p_move)
-    p_jog = add("jog", cmd_motion, "相对当前位置转动(0x95)")
+    p_jog = add(sub, "jog", cmd_motion, "相对当前位置转动(0x95)")
     _add_target_args(p_jog)
-    p_torque = add("torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 停止时按实际转速缓减速")
+    p_torque = add(sub, "torque", cmd_motion, "力矩脉冲(0x93); 空载时轴会持续加速, 停止时按实际转速缓减速")
     p_torque.add_argument("--nm", type=float, required=True,
                           help="目标力矩 N·m; 0.1 N·m 量级常低于静摩擦只出力不转, 空载约 0.3 N·m 起转")
     p_torque.add_argument("--seconds", type=float, default=0.2, help="运行秒数(默认 0.2)")

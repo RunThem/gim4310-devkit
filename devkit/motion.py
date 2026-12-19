@@ -27,11 +27,12 @@ Duration 到期不停车, `0x97` 中止也不停车.
 参考超过阈值就把力矩缓释到 0 并退回无力矩, 不跟手对抗. 全程不切 `0x94` 速度模式,
 避免模式切换时的插值与速度环积分顿挫.
 
-稳速抗扰模式 (`hold`) 是另一套主动速度保持: 使能后每拍读输出轴转速
-`0xB4/0x14`, 以"实测转速向 0 偏移一个小步长"作为 `0x94` 目标速度. 实测手拨时
-电驱速度环会加大电流对抗外力, 输出轴近乎拨不动, 松手后按 `--decay-rpm-s` 缓降.
-当 `|Iq|` 达到 `--resist-iq-a` 时暂停缓降偏置 (目标改为实测转速), 避免手顶住时
-速度环固定误差让积分把电流持续顶高; `--decay-rpm-s 0` 为纯速度保持.
+静止保持模式 (`hold`) 让电驱速度环把输出轴刹停并保持在 0 转速: 每拍 `0x94`
+目标速度恒为 0, 外力未超过电驱 `0x01` 电流上限对应的力矩时速度环顶住外力, 轴不转;
+超过时电流饱和, 轴才会被拨动. 默认不设软件上限(`--limit-iq-a 0`). 可选给出正的
+`--limit-iq-a`: 每拍读 `|Iq|` 作为外力大小, 达到该值时视为施加的力超过了设定的
+软件极限, 该拍目标改为实测转速, 不再继续加力对抗, 轴可以被拨动; 外力撤掉后目标
+回到 0, 速度环把轴刹停并继续保持.
 
 两种模式退出时 (时长到或 Ctrl-C) 都按普通速度模式缓停到 0 再发 `0x92`.
 
@@ -76,15 +77,12 @@ DEFAULT_RAMP_S = 0.5
 DEFAULT_ACCEL_RPM_S = 120.0
 #: 默认减速斜率(RPM/s): 缓停止时长 >= 实际转速 / 该值; 0 表示只用 ramp 固定时长
 DEFAULT_DECEL_RPM_S = 120.0
-#: 稳速抗扰模式: 松手后目标速度的默认缓降斜率(RPM/s)与控制频率(Hz)
-DEFAULT_HOLD_DECAY_RPM_S = 20.0
+#: 静止保持模式: 控制频率(Hz)与可选的软件外力上限判定电流(A);
+#: 0 表示不设软件上限, 始终目标速度 0, 保持力上限由电驱 0x01 电流上限决定
 DEFAULT_HOLD_HZ = 50.0
-#: 稳速抗扰模式: 实测转速低于该值直接给 0, 避免低速噪声让速度环抖动
-HOLD_STOP_RPM = 0.5
-#: 稳速抗扰模式: 单拍时间差上限, 防止调度卡顿后一步把目标降太多
+DEFAULT_HOLD_LIMIT_IQ_A = 0.0
+#: 时间差上限, 防止调度卡顿后单拍步长过大 (float 模式用)
 HOLD_DT_MAX_S = 0.25
-#: 稳速抗扰模式: |Iq| 达到该值视为手在对抗, 暂停缓降偏置 (A); 0 表示不暂停
-DEFAULT_HOLD_PAUSE_IQ_A = 1.0
 #: 零重力漂浮模式: 待机/手拨时 0x93 保持 0 N·m, 松手后主动缓降的默认斜率与控制频率
 DEFAULT_FLOAT_DECAY_RPM_S = 5.0
 DEFAULT_FLOAT_HZ = 100.0
@@ -170,36 +168,31 @@ def decel_seconds(speed_rpm: float, ramp_s: float, decel_rpm_s: float) -> float:
 
 def hold_target(
     measured_rpm: float,
-    decay_rpm_s: float,
-    dt_s: float,
-    max_rpm: float | None = None,
+    *,
+    limit_iq_a: float | None = None,
     iq_a: float | None = None,
-    pause_iq_a: float | None = None,
+    max_rpm: float | None = None,
 ) -> float:
-    """稳速抗扰模式的下一拍速度目标: 从实测转速向 0 偏移 `decay_rpm_s * dt`.
+    """静止保持模式的下一拍速度目标.
 
-    `decay_rpm_s` = 0 时目标就是实测转速, 即纯速度保持. 当给出 `pause_iq_a` > 0
-    且 `|iq_a|` 达到该值时, 视为手正在对抗, 目标直接取实测转速, 暂停缓降偏置以免
-    速度环固定误差让积分把电流持续顶高. 低于 HOLD_STOP_RPM 直接给 0, 可用
-    `max_rpm` 钳制, 防止超过 `0x02`/`0x11` 的输出转速上限.
+    正常情况下目标速度为 0, 让速度环把轴刹停并保持不动. 当给出 `limit_iq_a` > 0
+    且 `|iq_a|` 达到该值时, 视为施加的力超过了极限, 目标改为实测转速, 不再继续
+    加力对抗, 允许轴被外力拨动. `limit_iq_a` 为 0 或 None 时不设软件上限.
+    目标可用 `max_rpm` 钳制, 防止跟随实测转速时超过 `0x02`/`0x11` 的输出上限.
     """
     measured = float(measured_rpm)
     if not math.isfinite(measured):
         measured = 0.0
-    if abs(measured) <= HOLD_STOP_RPM:
-        target = 0.0
-    elif decay_rpm_s <= 0 or dt_s <= 0:
-        target = measured
-    elif (
-        pause_iq_a is not None
-        and pause_iq_a > 0
+    if (
+        limit_iq_a is not None
+        and limit_iq_a > 0
         and iq_a is not None
-        and abs(float(iq_a)) >= float(pause_iq_a)
+        and math.isfinite(float(iq_a))
+        and abs(float(iq_a)) >= float(limit_iq_a)
     ):
         target = measured
     else:
-        step = max(0.0, float(decay_rpm_s) * max(0.0, float(dt_s)))
-        target = measured - math.copysign(min(step, abs(measured)), measured)
+        target = 0.0
     if max_rpm is not None:
         limit = abs(float(max_rpm))
         target = max(-limit, min(limit, target))
@@ -411,9 +404,9 @@ class MotionPlan:
     ramp_s: float = 0.0           # 缓启动时长下限, 也是缓停止时长下限; 0 = 阶跃
     accel_rpm_s: float = DEFAULT_ACCEL_RPM_S  # 速度模式缓启动加速度; 0 = 只用 ramp_s
     decel_rpm_s: float = DEFAULT_DECEL_RPM_S  # 缓停止减速斜率; 0 = 只用 ramp_s
-    decay_rpm_s: float = 0.0      # 稳速抗扰模式: 目标速度缓降斜率(RPM/s); 0 = 纯保持
-    max_rpm: float | None = None  # 稳速抗扰模式: 速度指令上限(RPM); None 表示按配置推算
-    pause_iq_a: float | None = None  # 稳速抗扰模式: 对抗判定电流(A); 0/None 不暂停
+    decay_rpm_s: float = 0.0      # float 模式: 松手后参考缓降斜率(RPM/s)
+    max_rpm: float | None = None  # hold/float 模式: 速度指令上限(RPM); None 表示按配置推算
+    limit_iq_a: float | None = None  # hold 模式: 外力上限判定电流(A); 0/None 不设软件上限
 
 
 @dataclass
@@ -448,9 +441,9 @@ class MotionReport:
     accel_rpm_s: float | None = None    # 速度模式使用的缓启动加速度
     decel_s: float | None = None        # 实际缓停止时长
     decel_from_rpm: float | None = None  # 缓停止起始转速
-    decay_rpm_s: float | None = None     # 稳速抗扰模式的缓降斜率
-    max_rpm: float | None = None         # 稳速抗扰模式使用的速度上限
-    pause_iq_a: float | None = None      # 稳速抗扰模式的对抗判定电流
+    decay_rpm_s: float | None = None     # float 模式的缓降斜率
+    max_rpm: float | None = None         # hold/float 模式使用的速度上限
+    limit_iq_a: float | None = None      # hold 模式的外力上限判定电流
     total_s: float = 0.0                # 从主指令发出到停止的总耗时
     last_command: float | None = None    # 最近一次下发的目标值(RPM 或 N·m)
     fault_before: int | None = None
@@ -508,7 +501,7 @@ class MotionReport:
             "decel_from_rpm": None if self.decel_from_rpm is None else round(self.decel_from_rpm, 3),
             "decay_rpm_s": self.decay_rpm_s,
             "max_rpm": None if self.max_rpm is None else round(self.max_rpm, 3),
-            "pause_iq_a": self.pause_iq_a,
+            "limit_iq_a": self.limit_iq_a,
             "total_s": round(self.total_s, 3),
             "res": {
                 "start": self.res_start,
@@ -658,17 +651,13 @@ class MotionRunner:
     def plan_hold(
         self,
         *,
-        decay_rpm_s: float = DEFAULT_HOLD_DECAY_RPM_S,
+        limit_iq_a: float | None = DEFAULT_HOLD_LIMIT_IQ_A,
         seconds: float | None = None,
         ramp_s: float = DEFAULT_RAMP_S,
         decel_rpm_s: float = DEFAULT_DECEL_RPM_S,
         max_rpm: float | None = None,
-        pause_iq_a: float | None = DEFAULT_HOLD_PAUSE_IQ_A,
     ) -> MotionPlan:
-        """稳速抗扰模式: 0x94 目标速度跟随实测值, 手拨时主动抗扰, 松手后缓降."""
-        decay_rpm_s = self._finite(decay_rpm_s, "缓降斜率")
-        if decay_rpm_s < 0:
-            raise ConfigError(f"缓降斜率不能为负, 实际 {decay_rpm_s:g} RPM/s")
+        """静止保持模式: 0x94 目标速度 0, |Iq| 达到力极限时允许轴被拨动."""
         ramp_s = self._check_ramp(ramp_s)
         decel_rpm_s = self._check_decel_rate(decel_rpm_s)
         duration_ms: int | None = None
@@ -679,21 +668,21 @@ class MotionRunner:
             max_rpm = self._finite(max_rpm, "转速上限")
             if max_rpm <= 0:
                 raise ConfigError(f"转速上限必须大于 0, 实际 {max_rpm:g} RPM")
-        if pause_iq_a is not None:
-            pause_iq_a = self._finite(pause_iq_a, "对抗判定电流")
-            if pause_iq_a < 0:
-                raise ConfigError(f"对抗判定电流不能为负, 实际 {pause_iq_a:g} A")
+        if limit_iq_a is not None:
+            limit_iq_a = self._finite(limit_iq_a, "力极限电流")
+            if limit_iq_a < 0:
+                raise ConfigError(f"力极限电流不能为负, 实际 {limit_iq_a:g} A")
         timing = f"最长 {seconds:g} s" if seconds is not None else "Ctrl-C 退出"
-        decay_text = (
-            f"松手按 {decay_rpm_s:g} RPM/s 缓降" if decay_rpm_s > 0 else "纯速度保持(不缓降)"
+        limit_text = (
+            f"|Iq| 超过 {limit_iq_a:g} A 才允许被拨动"
+            if limit_iq_a else "受电驱 0x01 电流上限约束"
         )
-        pause_text = f", 对抗判定 {pause_iq_a:g} A" if pause_iq_a else ""
         return MotionPlan(
             "hold",
-            f"稳速抗扰模式: 速度跟随实测值, {decay_text}{pause_text}, {timing}",
+            f"静止保持模式: 目标速度 0, {limit_text}, {timing}",
             "speed", 0.0, duration_ms,
             ramp_s=ramp_s, decel_rpm_s=decel_rpm_s,
-            decay_rpm_s=decay_rpm_s, max_rpm=max_rpm, pause_iq_a=pause_iq_a,
+            max_rpm=max_rpm, limit_iq_a=limit_iq_a,
         )
 
     def plan_float(
@@ -919,29 +908,25 @@ class MotionRunner:
         return float(max_motor_rpm) / float(ratio)
 
     def _run_hold(self, report: MotionReport, plan: MotionPlan, t0: float, duration_s: float | None) -> None:
-        """稳速抗扰模式: 0x94 目标速度跟随实测转速, 手拨时速度环主动抗扰.
+        """静止保持模式: 0x94 目标速度 0, 力超限时改为跟随实测转速让出.
 
-        每拍把目标设为实测转速向 0 偏移 `decay_rpm_s * dt`; 手拨时速度环会加大
-        电流对抗外力. 当上拍 |Iq| 达到 `pause_iq_a` 时暂停缓降偏置 (目标取实测),
-        避免固定误差让速度环积分持续顶高电流. 退出后按速度模式缓停.
+        正常拍目标速度为 0, 速度环刹停并顶住外力; 当 |Iq| 达到 `limit_iq_a`
+        (施加的力超过极限) 时, 本拍目标改为实测转速, 不再加力对抗, 允许轴被拨动;
+        外力撤掉后目标回到 0, 重新刹停. 退出后按速度模式缓停.
         """
         limit = plan.max_rpm if plan.max_rpm is not None else self._output_limit_rpm()
-        report.decay_rpm_s = plan.decay_rpm_s
         report.max_rpm = limit
-        report.pause_iq_a = plan.pause_iq_a
+        report.limit_iq_a = plan.limit_iq_a
         self.emit(
             "hold_mode",
-            decay_rpm_s=plan.decay_rpm_s,
+            limit_iq_a=plan.limit_iq_a,
             max_rpm=limit,
-            pause_iq_a=plan.pause_iq_a,
             hz=1.0 / self.period_s,
         )
 
         deadline = None if duration_s is None else t0 + duration_s
-        last_t = t0
         next_t = t0
         last_feedback: frames.Feedback | None = None
-        last_iq_a: float | None = None
         first = True
         while True:
             now = self.clock()
@@ -953,21 +938,18 @@ class MotionRunner:
                 if deadline is not None and now >= deadline:
                     break
             next_t += self.period_s
-            dt = min(HOLD_DT_MAX_S, max(0.0, now - last_t))
-            last_t = now
 
             measured = self._current_rpm()
             if measured is None and last_feedback is not None:
                 measured = last_feedback.speed_rpm
             if measured is None:
-                measured = report.last_command or 0.0
+                measured = 0.0
+            iq_a = self.client.indicator(IND_IQ)
             target = hold_target(
                 measured,
-                plan.decay_rpm_s,
-                dt,
-                limit,
-                iq_a=last_iq_a,
-                pause_iq_a=plan.pause_iq_a,
+                limit_iq_a=plan.limit_iq_a,
+                iq_a=iq_a,
+                max_rpm=limit,
             )
 
             feedback = self._send_command("speed", target)
@@ -978,9 +960,6 @@ class MotionRunner:
                 report.res_command = feedback.res_code
                 self.emit("command", feedback=feedback, t0=t0)
                 first = False
-            iq_a = self.client.indicator(IND_IQ)
-            if iq_a is not None:
-                last_iq_a = iq_a
             sample = Sample(
                 self.clock() - t0,
                 measured,
@@ -1113,8 +1092,8 @@ class MotionRunner:
             else:
                 start = report.last_command or 0.0
             if report.max_rpm is not None:
-                # 稳速抗扰模式下转速可能被手拨到输出上限以上; 超限的速度帧会被电驱拒绝
-                # 并置异常, 所以退出缓停的首拍目标也钳到上限.
+                # 静止保持/零重力模式下转速可能被手拨到输出上限以上; 超限的速度帧会被
+                # 电驱拒绝并置异常, 所以退出缓停的首拍目标也钳到上限.
                 start = max(-report.max_rpm, min(report.max_rpm, start))
             self._decelerate_speed(
                 report, plan, t0, start,

@@ -19,12 +19,10 @@ from devkit.client import GimClient
 from devkit.errors import ConfigError, ResponseError
 from devkit.motion import (
     DEFAULT_FLOAT_DECAY_RPM_S,
-    DEFAULT_HOLD_DECAY_RPM_S,
-    DEFAULT_HOLD_PAUSE_IQ_A,
+    DEFAULT_HOLD_LIMIT_IQ_A,
     FLOAT_DECAY_GRACE_SAMPLES,
     FLOAT_RELEASE_ERROR_RPM,
     FLOAT_START_RPM,
-    HOLD_STOP_RPM,
     MIN_MOVE_S,
     FloatController,
     MotionRunner,
@@ -436,97 +434,102 @@ class TorqueTest(unittest.TestCase):
         self.assertEqual(runner.plan_torque(1.5, 0.2).value, 1.5)
 
 
+class _HighIqDrive(MockGimDrive):
+    """恒定上报高 Iq, 模拟施加的力超过极限."""
+
+    iq_a: float = 2.0
+
+    def handle(self, frame: bytes) -> bytes | None:
+        data = bytes(frame)
+        if data[0] == frames.CMD_INDICATOR and data[1] == 0x09:
+            self._advance(time.monotonic())
+            return bytes([frames.CMD_INDICATOR, 0x09, 0x00, 0x00]) + struct.pack("<f", self.iq_a)
+        return super().handle(data)
+
+
 class HoldTest(unittest.TestCase):
-    """稳速抗扰模式: 0x94 速度跟随实测转速, 手拨时主动对抗并缓降."""
+    """静止保持模式: 0x94 目标速度 0, 外力未超限时保持停止, 超限才让出."""
 
     def test_hold_target_helper(self) -> None:
-        self.assertEqual(hold_target(0.0, 20.0, 0.02), 0.0)
-        self.assertEqual(hold_target(HOLD_STOP_RPM / 2, 20.0, 0.02), 0.0)
-        self.assertAlmostEqual(hold_target(60.0, 20.0, 0.02), 59.6, places=6)
-        self.assertAlmostEqual(hold_target(-60.0, 20.0, 0.02), -59.6, places=6)
-        self.assertAlmostEqual(hold_target(60.0, 20.0, 0.0), 60.0, places=6)
-        self.assertAlmostEqual(hold_target(60.0, 20.0, 0.02, max_rpm=10.0), 10.0, places=6)
-        self.assertAlmostEqual(hold_target(-60.0, 20.0, 0.02, max_rpm=10.0), -10.0, places=6)
-        # decay 0 = 纯速度保持
-        self.assertAlmostEqual(hold_target(60.0, 0.0, 0.02), 60.0, places=6)
-        # |Iq| 达到对抗判定值时暂停缓降, 目标取实测值
+        # 未超限: 目标恒为 0
+        self.assertEqual(hold_target(0.0), 0.0)
+        self.assertEqual(hold_target(60.0, limit_iq_a=1.0, iq_a=0.4), 0.0)
+        self.assertEqual(hold_target(-60.0, limit_iq_a=1.0, iq_a=-0.9), 0.0)
+        # 达到或超过极限: 目标取实测转速, 允许轴被拨动
         self.assertAlmostEqual(
-            hold_target(60.0, 20.0, 0.02, iq_a=2.0, pause_iq_a=1.0), 60.0, places=6
+            hold_target(60.0, limit_iq_a=1.0, iq_a=1.0), 60.0, places=6
         )
         self.assertAlmostEqual(
-            hold_target(60.0, 20.0, 0.02, iq_a=-2.0, pause_iq_a=1.0), 60.0, places=6
+            hold_target(-60.0, limit_iq_a=1.0, iq_a=-2.0), -60.0, places=6
         )
         self.assertAlmostEqual(
-            hold_target(60.0, 20.0, 0.02, iq_a=0.4, pause_iq_a=1.0), 59.6, places=6
+            hold_target(60.0, limit_iq_a=1.0, iq_a=2.0, max_rpm=10.0), 10.0, places=6
         )
-        # 对抗判定为 0 时不暂停
         self.assertAlmostEqual(
-            hold_target(60.0, 20.0, 0.02, iq_a=5.0, pause_iq_a=0.0), 59.6, places=6
+            hold_target(-60.0, limit_iq_a=1.0, iq_a=2.0, max_rpm=10.0), -10.0, places=6
         )
+        # 不设软件上限时不超限判定: 始终目标 0
+        self.assertEqual(hold_target(60.0, limit_iq_a=0.0, iq_a=5.0), 0.0)
+        self.assertEqual(hold_target(60.0, limit_iq_a=None, iq_a=5.0), 0.0)
+        # 非法读数按未超限处理
+        self.assertEqual(hold_target(float("nan"), limit_iq_a=1.0, iq_a=5.0), 0.0)
+        self.assertEqual(hold_target(60.0, limit_iq_a=1.0, iq_a=float("nan")), 0.0)
 
     def test_plan_hold_defaults_and_validation(self) -> None:
         _, runner, _ = make_runner()
         plan = runner.plan_hold()
         self.assertEqual(plan.kind, "hold")
         self.assertEqual(plan.mode, "speed")
-        self.assertEqual(plan.decay_rpm_s, DEFAULT_HOLD_DECAY_RPM_S)
-        self.assertEqual(plan.pause_iq_a, DEFAULT_HOLD_PAUSE_IQ_A)
+        self.assertEqual(plan.limit_iq_a, DEFAULT_HOLD_LIMIT_IQ_A)
+        self.assertEqual(plan.limit_iq_a, 0.0)
+        self.assertEqual(plan.decay_rpm_s, 0.0)
         self.assertIsNone(plan.duration_ms)
         self.assertIsNone(plan.max_rpm)
-        self.assertEqual(runner.plan_hold(decay_rpm_s=0).decay_rpm_s, 0.0)
+        self.assertIsNone(runner.plan_hold(limit_iq_a=None).limit_iq_a)
         with self.assertRaises(ConfigError):
-            runner.plan_hold(decay_rpm_s=-1)
+            runner.plan_hold(limit_iq_a=-0.1)
         with self.assertRaises(ConfigError):
-            runner.plan_hold(decay_rpm_s=float("nan"))
+            runner.plan_hold(limit_iq_a=float("nan"))
         with self.assertRaises(ConfigError):
             runner.plan_hold(seconds=0)
         with self.assertRaises(ConfigError):
             runner.plan_hold(max_rpm=0)
         with self.assertRaises(ConfigError):
-            runner.plan_hold(pause_iq_a=-0.1)
-        with self.assertRaises(ConfigError):
             runner.plan_hold(ramp_s=-0.1)
 
-    def test_hold_follows_hand_and_decays(self) -> None:
+    def test_hold_brakes_and_keeps_stopped_below_limit(self) -> None:
         drive, runner, client = make_runner()
         injected = False
 
         def inject(kind: str, payload: dict) -> None:
             nonlocal injected
-            if kind == "sample" and not injected and payload["sample"].t >= 0.05:
+            if kind == "sample" and not injected and payload["sample"].t >= 0.02:
                 injected = True
                 drive.omega_rad_s = 60.0 * (2.0 * 3.141592653589793 / 60.0)  # 手拨到 60 RPM
 
         runner.on_event = inject
         report = runner.run(
             runner.plan_hold(
-                decay_rpm_s=20, seconds=0.4, ramp_s=0.05, decel_rpm_s=480, max_rpm=200
+                seconds=0.4, ramp_s=0.05, decel_rpm_s=480, max_rpm=200,
+                limit_iq_a=1.0,
             )
         )
         self.assertTrue(injected)
         self.assertTrue(report.ok, report.error)
-        self.assertEqual(report.decay_rpm_s, 20)
+        self.assertEqual(report.limit_iq_a, 1.0)
         self.assertFalse(drive.enabled)
         self.assertEqual(report.stop_res, [0])
 
         samples = [s for s in report.samples if s.rpm is not None and s.command is not None]
         self.assertTrue(all(s.command_mode == "speed" for s in samples))
-        self.assertTrue(all(abs(s.command) <= abs(s.rpm) + 1e-6 for s in samples))
+        # 未超限: 始终给 0 目标, 轴被速度环刹停
+        self.assertTrue(all(s.command == 0.0 for s in samples))
         peak = max(s.rpm for s in samples)
         self.assertGreater(peak, 40.0)
-        self.assertGreater(max(s.command for s in samples), 40.0)  # 目标跟着手走, 不是直接刹到 0
-        self.assertLess(samples[-1].rpm, peak - 1.0)  # 松手后主动缓降
+        self.assertLess(samples[-1].rpm, 1.0)
         client.close()
 
-    def test_hold_pauses_decay_when_current_high(self) -> None:
-        class _HighIqDrive(MockGimDrive):
-            def handle(self, frame: bytes) -> bytes | None:
-                data = bytes(frame)
-                if data[0] == frames.CMD_INDICATOR and data[1] == 0x09:
-                    self._advance(time.monotonic())
-                    return bytes([frames.CMD_INDICATOR, 0x09, 0x00, 0x00]) + struct.pack("<f", 2.0)
-                return super().handle(data)
-
+    def test_hold_yields_when_force_exceeds_limit(self) -> None:
         drive, runner, client = make_runner(_HighIqDrive())
         injected = False
 
@@ -539,24 +542,25 @@ class HoldTest(unittest.TestCase):
         runner.on_event = inject
         report = runner.run(
             runner.plan_hold(
-                decay_rpm_s=20, seconds=0.2, ramp_s=0.05, decel_rpm_s=480,
-                max_rpm=200, pause_iq_a=1.0,
+                seconds=0.2, ramp_s=0.05, decel_rpm_s=480, max_rpm=200,
+                limit_iq_a=1.0,
             )
         )
         self.assertTrue(report.ok, report.error)
-        self.assertEqual(report.pause_iq_a, 1.0)
-        # 高 Iq 时缓降暂停: 目标等于实测转速, 而不是再向下偏移 (只看运行段, 不含退出缓停)
+        self.assertEqual(report.limit_iq_a, 1.0)
         hold_samples = [
             s for s in report.samples
             if s.t < report.duration_s - 1e-6
-            and s.rpm is not None and s.command is not None and abs(s.rpm) > 1.0
+            and s.rpm is not None and s.command is not None
         ]
         self.assertTrue(hold_samples)
         self.assertTrue(all(abs(s.command - s.rpm) < 1e-6 for s in hold_samples))
+        self.assertGreater(max(s.command for s in hold_samples), 40.0)
+        self.assertGreater(hold_samples[-1].rpm, 40.0)
         client.close()
 
     def test_hold_clamps_commands_to_limit(self) -> None:
-        drive, runner, client = make_runner()
+        drive, runner, client = make_runner(_HighIqDrive())
         injected = False
 
         def inject(kind: str, payload: dict) -> None:
@@ -568,7 +572,7 @@ class HoldTest(unittest.TestCase):
         runner.on_event = inject
         report = runner.run(
             runner.plan_hold(
-                decay_rpm_s=20, seconds=0.15, ramp_s=0.05, decel_rpm_s=480, max_rpm=10
+                seconds=0.15, ramp_s=0.05, decel_rpm_s=480, max_rpm=10,
             )
         )
         self.assertTrue(report.ok, report.error)
@@ -585,12 +589,12 @@ class HoldTest(unittest.TestCase):
         client.close()
 
     def test_hold_derives_limit_from_config(self) -> None:
-        drive, runner, client = make_runner()
+        drive, runner, client = make_runner(_HighIqDrive())
         drive.configs[(0x00, 0x02)] = 100
         drive.configs[(0x00, 0x11)] = 10  # 输出上限 = 10 RPM
         drive.omega_rad_s = 50.0 * (2.0 * 3.141592653589793 / 60.0)
         report = runner.run(
-            runner.plan_hold(decay_rpm_s=20, seconds=0.12, ramp_s=0.05, decel_rpm_s=480)
+            runner.plan_hold(seconds=0.12, ramp_s=0.05, decel_rpm_s=480)
         )
         self.assertTrue(report.ok, report.error)
         self.assertAlmostEqual(report.max_rpm or 0.0, 10.0, places=6)

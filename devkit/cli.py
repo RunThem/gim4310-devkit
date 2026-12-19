@@ -51,9 +51,8 @@ from .motion import (
     DEFAULT_DECEL_RPM_S,
     DEFAULT_FLOAT_DECAY_RPM_S,
     DEFAULT_FLOAT_HZ,
-    DEFAULT_HOLD_DECAY_RPM_S,
     DEFAULT_HOLD_HZ,
-    DEFAULT_HOLD_PAUSE_IQ_A,
+    DEFAULT_HOLD_LIMIT_IQ_A,
     DEFAULT_RAMP_S,
     MotionPlan,
     MotionReport,
@@ -497,9 +496,8 @@ def _target_rad(args) -> float:
 def _build_plan(args, runner: MotionRunner) -> MotionPlan:
     if args.command == "hold":
         return runner.plan_hold(
-            decay_rpm_s=args.decay, seconds=args.seconds,
+            limit_iq_a=args.limit_iq, seconds=args.seconds,
             ramp_s=args.ramp, decel_rpm_s=args.decel, max_rpm=args.max_rpm,
-            pause_iq_a=args.pause_iq,
         )
     if args.command == "float":
         return runner.plan_float(
@@ -559,12 +557,13 @@ def _make_printer(args):
         elif kind == "hold_mode":
             limit = payload.get("max_rpm")
             limit_text = "" if limit is None else f", 速度上限 {limit:.1f} RPM"
-            decay = payload["decay_rpm_s"]
-            decay_text = f"缓降 {decay:g} RPM/s" if decay > 0 else "纯速度保持"
-            pause_iq = payload.get("pause_iq_a")
-            pause_text = "" if not pause_iq else f", 对抗判定 {pause_iq:g} A"
-            say(f"  稳速抗扰模式: 速度跟随 + {decay_text}{limit_text}{pause_text}; "
-                "手拨时对抗外力, Ctrl-C 退出")
+            force_limit = payload.get("limit_iq_a")
+            force_text = (
+                f"|Iq| 超过 {force_limit:g} A 才允许被拨动"
+                if force_limit else "受电驱 0x01 电流上限约束"
+            )
+            say(f"  静止保持模式: 目标速度 0, {force_text}{limit_text}; "
+                "外力未超限时保持停止, Ctrl-C 退出")
         elif kind == "float_mode":
             limit = payload.get("max_rpm")
             limit_text = "" if limit is None else f", 速度上限 {limit:.1f} RPM"
@@ -628,21 +627,19 @@ def _print_report(args, report: MotionReport) -> int:
     hold_label = "力矩 0 保持" if report.kind == "float" else "速度 0 保持"
     print(f"  响应码    启动 {_res(report.res_start)} / {hold_label} {_res(report.res_hold)} / "
           f"指令 {_res(report.res_command)}{zero}")
-    if report.decay_rpm_s is not None:
-        if report.kind == "float":
-            detail = f"缓降 {report.decay_rpm_s:g} RPM/s"
-            if report.max_rpm is not None:
-                detail += f", 速度上限 {report.max_rpm:.1f} RPM"
-            print(f"  零重力    {detail}")
-        else:
-            hold_text = (
-                f"缓降 {report.decay_rpm_s:g} RPM/s" if report.decay_rpm_s > 0 else "纯速度保持(不缓降)"
-            )
-            if report.pause_iq_a:
-                hold_text += f", 对抗判定 {report.pause_iq_a:g} A"
-            if report.max_rpm is not None:
-                hold_text += f", 速度上限 {report.max_rpm:.1f} RPM"
-            print(f"  稳速抗扰  {hold_text}")
+    if report.kind == "float" and report.decay_rpm_s is not None:
+        detail = f"缓降 {report.decay_rpm_s:g} RPM/s"
+        if report.max_rpm is not None:
+            detail += f", 速度上限 {report.max_rpm:.1f} RPM"
+        print(f"  零重力    {detail}")
+    if report.kind == "hold":
+        hold_text = (
+            f"软件力极限 {report.limit_iq_a:g} A"
+            if report.limit_iq_a else "不设软件力极限(受电驱 0x01 电流上限约束)"
+        )
+        if report.max_rpm is not None:
+            hold_text += f", 速度上限 {report.max_rpm:.1f} RPM"
+        print(f"  静止保持  {hold_text}, 超限前保持停止")
     if report.ramp_s is not None:
         applied = report.ramp_applied_s or 0.0
         wanted = report.ramp_target_s or 0.0
@@ -752,7 +749,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python devkit.py jog --deg 15                  # 相对当前位置转 15 度\n"
             "  python devkit.py move --rad 1.5                # 到绝对位置 1.5 rad(多圈)\n"
             "  python devkit.py torque --nm 0.05 --sec 0.2\n"
-            "  python devkit.py hold --decay-rpm-s 20         # 稳速抗扰: 手拨时对抗外力, Ctrl-C 退出\n"
+            "  python devkit.py hold                         # 静止保持: 目标速度 0, 顶得住外力, Ctrl-C 退出\n"
             "  python devkit.py float                         # 零重力漂浮: 待机无力矩, 松手后主动缓降\n"
             "  python devkit.py stop                          # 唯一能停车的帧\n"
             "  python devkit.py raw --hex \"84 00 11 00 00 00 00 00\"\n"
@@ -844,18 +841,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_torque.add_argument("--hz", type=float, default=argparse.SUPPRESS, help="监视频率(默认 20)")
     p_hold = add(
         sub, "hold", cmd_motion,
-        "稳速抗扰模式(0x94 速度跟随); 手拨时对抗外力, 松手后缓降, Ctrl-C 退出",
-        "稳速抗扰模式: 电驱持续使能, 主机每拍读 0xB4/0x14 输出轴转速, 以实测转速"
-        "向 0 偏移一小步作为 0x94 目标速度. 实测手拨时电驱速度环会加大电流对抗外力, "
-        "输出轴近乎拨不动; 松手后按 --decay-rpm-s 缓降. 当 |Iq| 达到 --resist-iq-a 时"
-        "暂停缓降偏置, 避免速度环固定误差让积分把电流持续顶高; --decay-rpm-s 0 为纯"
-        "速度保持. 退出时按实际转速缓停再发 0x92. GIM rev2.2 没有内置无重力/阻尼"
-        "寄存器, 这不是无重力模式.",
+        "静止保持模式(0x94 目标速度 0); 外力未超限时保持停止, 超限才允许被拨动",
+        "静止保持模式: 电驱持续使能, 主机每拍把 0x94 目标速度设为 0, 速度环把输出轴"
+        "刹停并保持不动; 施加的力超过电驱 0x01 电流上限对应的力矩时轴才会被拨动. "
+        "默认不设软件上限(--limit-iq-a 0), 始终目标 0. 可选 --limit-iq-a 给出更低的"
+        "软件力极限: 每拍读 0xB4/0x09 |Iq|, 达到该值时该拍目标改为实测转速, 不再加力"
+        "对抗, 允许轴被拨动; 外力撤掉后目标回到 0 重新刹停. 退出时按实际转速缓停再发 "
+        "0x92. GIM rev2.2 没有内置无重力/阻尼寄存器.",
     )
-    p_hold.add_argument("--decay-rpm-s", dest="decay", type=float, default=DEFAULT_HOLD_DECAY_RPM_S,
-                        help=f"目标速度缓降斜率 RPM/s(默认 {DEFAULT_HOLD_DECAY_RPM_S:g}; 0 = 纯速度保持)")
-    p_hold.add_argument("--resist-iq-a", dest="pause_iq", type=float, default=DEFAULT_HOLD_PAUSE_IQ_A,
-                        help=f"手对抗判定电流 A; |Iq| 达到该值时暂停缓降偏置(默认 {DEFAULT_HOLD_PAUSE_IQ_A:g}; 0 = 不暂停)")
+    p_hold.add_argument(
+        "--limit-iq-a", dest="limit_iq", type=float,
+        default=DEFAULT_HOLD_LIMIT_IQ_A,
+        help=f"可选的软件力极限判定电流 A; |Iq| 达到该值时才允许轴被拨动(默认 {DEFAULT_HOLD_LIMIT_IQ_A:g} = 不设软件上限, 由电驱 0x01 上限决定)",
+    )
     p_hold.add_argument("--sec", dest="seconds", type=float, default=None,
                         help="最长运行秒数; 不给则直到 Ctrl-C")
     p_hold.add_argument("--ramp", type=float, default=DEFAULT_RAMP_S,
